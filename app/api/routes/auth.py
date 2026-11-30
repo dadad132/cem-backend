@@ -1,5 +1,6 @@
 import re
 import uuid
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
@@ -21,14 +22,37 @@ class TokenResponse(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    email: str
+    email: Optional[str] = None
+    username: Optional[str] = None
     password: str
 
 
 @router.post("/login", response_model=TokenResponse)
 async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(User).where(User.email == data.email))
-    user = result.scalar_one_or_none()
+    username = (data.username or "").strip()
+    email = (data.email or "").strip()
+    identifier = username or email
+    if not identifier:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Incorrect email or password")
+
+    # Match unique username first; fall back to email only when unambiguous
+    user = (await db.execute(select(User).where(User.username == identifier))).scalar_one_or_none()
+    user_id = None
+    if not user:
+        # Only need to know whether the email is ambiguous, not load user rows.
+        matches = (await db.execute(
+            select(User.id).where(User.email == identifier).limit(2)
+        )).scalars().all()
+        if len(matches) > 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Multiple accounts share this email. Please log in with your username.",
+            )
+        user_id = matches[0] if matches else None
+
+    if user_id is not None:
+        user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+
     if not user or not verify_password(data.password, user.hashed_password):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Incorrect email or password")
 
@@ -43,8 +67,8 @@ async def signup(data: UserCreate, db: AsyncSession = Depends(get_db)):
     if not data.email:
         raise HTTPException(status_code=400, detail="Email is required")
 
-    exists = await db.execute(select(User).where(User.email == data.email))
-    if exists.scalar_one_or_none():
+    exists = await db.execute(select(User.id).where(User.email == data.email).limit(1))
+    if exists.first():
         raise HTTPException(status_code=400, detail="Email already registered")
 
     base_username = (data.username or data.email.split("@", 1)[0]).strip().lower()

@@ -558,13 +558,9 @@ async def web_profile_complete_post(
     if not user:
         request.session.clear()
         return RedirectResponse('/web/login', status_code=303)
-    # Check if email is already used by another user
-    if email:
-        exists = await db.execute(select(User).where(User.email == email, User.id != user_id))
-        if exists.scalar_one_or_none():
-            return templates.TemplateResponse('auth/profile_complete.html', {'request': request, 'user': user, 'error': 'Email already in use'}, status_code=400)
-    user.full_name = full_name
-    user.email = email
+    # Shared emails are allowed (login is by unique username)
+    user.full_name = full_name.strip()
+    user.email = email.strip() or None
     if preferred_meeting_platform:
         try:
             user.preferred_meeting_platform = MeetingPlatform(preferred_meeting_platform)
@@ -611,20 +607,9 @@ async def web_profile_post(
         request.session.clear()
         return RedirectResponse('/web/login', status_code=303)
     
-    # Check if email is already used by another user
-    if email:
-        exists = await db.execute(select(User).where(User.email == email, User.id != user_id))
-        if exists.scalar_one_or_none():
-            return templates.TemplateResponse('auth/profile.html', {
-                'request': request, 
-                'user': user, 
-                'error': 'Email already in use',
-                'landing_page_choices': LANDING_PAGE_OPTIONS,
-                'default_landing_page': DEFAULT_LANDING_PAGE,
-            }, status_code=400)
-    
-    user.full_name = full_name
-    user.email = email
+    # Shared emails are allowed (login is by unique username)
+    user.full_name = full_name.strip()
+    user.email = email.strip() or None
     if preferred_meeting_platform:
         try:
             user.preferred_meeting_platform = MeetingPlatform(preferred_meeting_platform)
@@ -2952,9 +2937,25 @@ async def web_admin_create_user_post(
             status_code=400
         )
     
+    username = username.strip()
+    full_name = full_name.strip()
+    email = email.strip()
+    if not username:
+        return templates.TemplateResponse(
+            'admin/create_user.html',
+            {
+                'request': request,
+                'access_projects': access_projects,
+                'user': user,
+                'error': 'Username is required',
+                'success': None,
+            },
+            status_code=400
+        )
+
     # Check if username already exists
-    exists = await db.execute(select(User).where(User.username == username))
-    if exists.scalar_one_or_none():
+    exists = await db.execute(select(User.id).where(User.username == username).limit(1))
+    if exists.first():
         return templates.TemplateResponse(
             'admin/create_user.html',
             {
@@ -2967,29 +2968,13 @@ async def web_admin_create_user_post(
             status_code=400
         )
     
-    # Check if email is already used
-    if email:
-        exists = await db.execute(select(User).where(User.email == email))
-        if exists.scalar_one_or_none():
-            return templates.TemplateResponse(
-                'admin/create_user.html',
-                {
-                    'request': request,
-                'access_projects': access_projects,
-                    'user': user,
-                    'error': 'Email already in use',
-                    'success': None,
-                },
-                status_code=400
-            )
-    
-    # Create new user
+    # Create new user (multiple users may share an email as long as usernames differ)
     new_user = User(
         username=username,
         hashed_password=get_password_hash(password),
         full_name=full_name,
         display_name=display_name.strip() or None,
-        email=email,
+        email=email or None,
         workspace_id=user.workspace_id,
         is_admin=is_admin,
         profile_completed=True,  # Admin sets all details
@@ -4799,13 +4784,6 @@ async def web_admin_edit_user(
         )
         if taken.first():
             return JSONResponse({'error': 'Username already taken'}, status_code=400)
-
-    if email and email != target_user.email:
-        taken = await db.execute(
-            select(User.id).where(User.email == email, User.id != user_id).limit(1)
-        )
-        if taken.first():
-            return JSONResponse({'error': 'Email already in use'}, status_code=400)
 
     if new_password:
         from app.core.security import validate_password
@@ -7963,15 +7941,29 @@ async def web_project_members_add(
     if not project:
         raise HTTPException(status_code=404, detail='Project not found')
     
-    # Find user by username or email in the same workspace
+    # Find user by username first (unique), then fall back to email in the same workspace
     user_identifier = user_identifier.strip()
     target_user = (await db.execute(
         select(User).where(
             User.workspace_id == user.workspace_id,
             User.is_active.is_(True),
-            (User.username == user_identifier) | (User.email == user_identifier)
+            User.username == user_identifier,
         )
     )).scalar_one_or_none()
+    if not target_user:
+        email_matches = (await db.execute(
+            select(User).where(
+                User.workspace_id == user.workspace_id,
+                User.is_active.is_(True),
+                User.email == user_identifier,
+            )
+        )).scalars().all()
+        if len(email_matches) > 1:
+            request.session['error_message'] = (
+                f'Multiple users share the email "{user_identifier}". Please enter a username instead.'
+            )
+            return RedirectResponse(f'/web/projects/{project_id}/members', status_code=303)
+        target_user = email_matches[0] if email_matches else None
     
     if not target_user:
         # User not found - return with error message
@@ -15460,16 +15452,25 @@ async def web_tickets_track_submit(
     # Verify email matches (check both guest email and requester email if user account)
     email_lower = email.strip().lower()
     ticket_emails = []
-    
+
     if ticket.guest_email:
         ticket_emails.append(ticket.guest_email.lower())
-    
-    # If ticket has a user, check their email too
+
+    # A signed-in user from another workspace must not be able to claim a
+    # ticket by adopting another account's (possibly shared) email address.
+    requester_id = request.session.get('user_id')
+    requester = None
+    if requester_id:
+        requester = (await db.execute(select(User).where(User.id == requester_id))).scalar_one_or_none()
+
+    # If ticket has a user, check their email only when that user belongs to
+    # the ticket's workspace and the verification is not cross-workspace.
     if ticket.created_by_id:
         user = (await db.execute(select(User).where(User.id == ticket.created_by_id))).scalar_one_or_none()
-        if user and user.email:
+        if (user and user.email and user.workspace_id == ticket.workspace_id
+                and not (requester and requester.workspace_id != ticket.workspace_id)):
             ticket_emails.append(user.email.lower())
-    
+
     if email_lower not in ticket_emails:
         request.session['error_message'] = 'Email address does not match this ticket. Please use the email you submitted the ticket with.'
         return RedirectResponse('/web/tickets/track', status_code=303)
@@ -19192,10 +19193,8 @@ async def web_invite_user(
         return RedirectResponse('/web/dashboard', status_code=303)
     
     access_projects = await _access_projects(db, user.workspace_id)
+    email = email.strip()
 
-    # Check if user with email already exists
-    existing = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
-    
     users = (await db.execute(
         select(User)
         .where(User.workspace_id == user.workspace_id)
@@ -19211,18 +19210,8 @@ async def web_invite_user(
             'error': "Choose whether this user sees all tickets or only their projects' tickets.",
             'success': None
         }, status_code=400)
-
-    if existing:
-        return templates.TemplateResponse('users/invite.html', {
-            'request': request,
-            'access_projects': access_projects,
-            'users': users,
-            'user': user,
-            'error': 'User with this email already exists',
-            'success': None
-        }, status_code=400)
     
-    # Create new user in the same workspace with a temporary password
+    # Create new user in the same workspace with a temporary password (emails may be shared)
     import secrets
     temp_password = secrets.token_urlsafe(16)
     

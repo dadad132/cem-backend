@@ -129,7 +129,6 @@ async def test_blank_fields_clear_or_keep(tmp_path):
     ({'username': 'ada'}, 'Username already taken'),
     ({'username': 'olive'}, 'Username already taken'),  # usernames are unique across companies
     ({'username': '  '}, 'Username is required'),
-    ({'email': 'ada@acme.test'}, 'Email already in use'),
     ({'new_password': 'short'}, 'Password must be at least 6 characters long'),
     ({'new_password': 'nouppercase'}, 'Password must contain at least one uppercase letter'),
 ])

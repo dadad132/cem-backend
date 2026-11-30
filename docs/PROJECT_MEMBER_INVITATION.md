@@ -85,17 +85,27 @@ For a user to be invited, they must:
 **Route**: `POST /web/projects/{project_id}/members/add`
 
 **Parameters**:
-- `user_identifier` (string): Username or email of user to invite
+- `user_identifier` (string): Username of user to invite (a unique email is also accepted)
 
 **Logic**:
 ```python
-# Search by username OR email in same workspace
-target_user = await db.execute(
+# Usernames are unique; prefer them over emails, which users may share.
+target_user = (await db.execute(
     select(User).where(
         User.workspace_id == current_user.workspace_id,
-        (User.username == user_identifier) | (User.email == user_identifier)
+        User.is_active.is_(True),
+        User.username == user_identifier,
     )
-)
+)).scalar_one_or_none()
+if not target_user:
+    # Multiple matches mean the email is ambiguous; ask for a username instead.
+    matches = (await db.execute(
+        select(User).where(
+            User.workspace_id == current_user.workspace_id,
+            User.is_active.is_(True),
+            User.email == user_identifier,
+        )
+    )).scalars().all()
 ```
 
 **Response**:

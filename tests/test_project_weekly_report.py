@@ -202,6 +202,28 @@ async def test_attachments_are_identical_to_download_endpoints(db, acme, monkeyp
         return wb
 
     monkeypatch.setattr(openpyxl, 'Workbook', fixed_workbook)
+    # save_workbook() also stamps each zip entry with the wall clock; freeze it
+    # so two builds that straddle a second boundary are still byte-identical.
+    import zipfile
+
+    original_zipinfo = zipfile.ZipInfo.__init__
+
+    def fixed_zipinfo(self, filename="", date_time=None, *args, **kwargs):
+        original_zipinfo(self, filename, fixed.timetuple()[:6], *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipInfo, '__init__', fixed_zipinfo)
+    # openpyxl.save_workbook() rewrites properties.modified with datetime.now().
+    import datetime as datetime_module
+    import openpyxl.writer.excel as excel_writer
+
+    monkeypatch.setattr(
+        excel_writer,
+        'datetime',
+        SimpleNamespace(
+            datetime=SimpleNamespace(now=lambda tz=None: fixed),
+            timezone=datetime_module.timezone,
+        ),
+    )
 
     label = "Exported by Bob Builder on 2026-11-16 08:05"
     name, content = await report_excel.build_project_report_excel(db, linked, None, None, label, fixed)

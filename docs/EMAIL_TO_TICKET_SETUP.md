@@ -101,7 +101,7 @@ Admins can manually trigger email checking:
 1. **Email Received** → Client sends email to `support@yourdomain.com`
 2. **System Checks** → Background task checks IMAP inbox every 5 minutes
 3. **Email Parsing** → Extracts subject, body, sender, attachments
-4. **User Matching** → Checks if sender email exists in workspace
+4. **Project Routing** → Matches the recipient address against a project's `support_email`; sender emails are not matched to user accounts (users may share an address)
 5. **Priority Detection** → Scans for keywords:
    - **Urgent**: "urgent", "emergency", "critical", "down", "not working"
    - **High**: "important", "high priority", "broken", "error"
