@@ -297,6 +297,7 @@ async def dispatch_ticket_webhook(
         if not ticket_matches_key_scope(
             key, guest_company=getattr(ticket, "guest_company", None),
             guest_email=getattr(ticket, "guest_email", None),
+            project_id=getattr(ticket, "related_project_id", None),
         ):
             continue                                      # never another client's ticket
         if (event == "ticket.commented" and comment is not None

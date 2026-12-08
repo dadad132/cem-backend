@@ -128,6 +128,49 @@
   </div>
   {% endmacro %}
 
+  {% macro project_checkboxes(selected_ids, prefix) %}
+  <div class="border border-slate-200 rounded-lg p-3 bg-white">
+    {% if projects %}
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-44 overflow-y-auto">
+      {% for project in projects %}
+      <label class="flex items-start gap-2 cursor-pointer">
+        <input type="checkbox" name="allowed_project_ids" value="{{ project.id }}"
+               id="{{ prefix }}-project-{{ project.id }}"
+               {% if (project.id|string) in selected_ids %}checked{% endif %}
+               class="mt-0.5 w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500">
+        <span class="text-sm text-slate-700">
+          {{ project.name }}
+          {% if project.is_archived %}<span class="text-[11px] text-slate-400">(archived)</span>{% endif %}
+        </span>
+      </label>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="text-xs text-slate-500">No projects in this workspace yet.</p>
+    {% endif %}
+  </div>
+  {% endmacro %}
+
+  {% macro company_checkboxes(selected_lower, prefix) %}
+  <div class="border border-slate-200 rounded-lg p-3 bg-white">
+    {% if companies %}
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-44 overflow-y-auto">
+      {% for company in companies %}
+      <label class="flex items-start gap-2 cursor-pointer">
+        <input type="checkbox" name="allowed_companies" value="{{ company }}"
+               id="{{ prefix }}-company-{{ loop.index }}"
+               {% if company|lower in selected_lower %}checked{% endif %}
+               class="mt-0.5 w-4 h-4 text-emerald-600 border-slate-300 rounded focus:ring-emerald-500">
+        <span class="text-sm text-slate-700">{{ company }}</span>
+      </label>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="text-xs text-slate-500">No client companies yet. Type names below.</p>
+    {% endif %}
+  </div>
+  {% endmacro %}
+
   <datalist id="api-key-companies">
     {% for company in companies %}
     <option value="{{ company }}">{{ company }}</option>
@@ -189,11 +232,15 @@
           <div class="border-t border-slate-100 pt-5">
             <p class="text-sm font-medium text-slate-700 mb-1">Client / Email lock</p>
             <p class="text-xs text-slate-500 mb-3">Leave blank for no restriction. A company, email or domain match is enough.</p>
+            <div class="mb-3">
+              <p class="text-xs font-medium text-slate-600 mb-1">Client / Company lock (tick 1 or more, or leave all unticked for all companies)</p>
+              {{ company_checkboxes([], 'create') }}
+            </div>
             <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
               <div>
-                <label for="create-company" class="block text-xs font-medium text-slate-600 mb-1">Client / Company</label>
+                <label for="create-company" class="block text-xs font-medium text-slate-600 mb-1">Other companies (comma separated)</label>
                 <input id="create-company" type="text" name="allowed_company" list="api-key-companies"
-                       placeholder="Mobilis" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                       placeholder="Mobilis, Acme" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
               </div>
               <div>
                 <label for="create-email" class="block text-xs font-medium text-slate-600 mb-1">Specific email</label>
@@ -205,6 +252,10 @@
                 <input id="create-domain" type="text" name="allowed_email_domain" placeholder="mobilis.co.za"
                        class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
               </div>
+            </div>
+            <div class="mt-4">
+              <p class="text-xs font-medium text-slate-600 mb-1">Project access lock (select 1 or more, or leave all unticked for all projects)</p>
+              {{ project_checkboxes([], 'create') }}
             </div>
             <label class="flex items-start gap-2 cursor-pointer mt-3">
               <input type="checkbox" name="allow_internal_comments" value="true"
@@ -259,6 +310,17 @@
           {% for key in keys %}
           {% set selected_scopes = key.scopes.split(',') if key.scopes else [] %}
           {% set selected_events = key.webhook_events.split(',') if key.webhook_events else [] %}
+          {% set selected_projects = key.allowed_project_ids.split(',') if key.allowed_project_ids else [] %}
+          {% set company_names_lower = companies|map('lower')|list %}
+          {% set key_companies = [] %}
+          {% set other_companies = [] %}
+          {% for raw_company in (key.allowed_company or '').split(',') %}
+            {% set company_name = raw_company|trim %}
+            {% if company_name %}
+              {% set _ = key_companies.append(company_name|lower) %}
+              {% if company_name|lower not in company_names_lower %}{% set _ = other_companies.append(company_name) %}{% endif %}
+            {% endif %}
+          {% endfor %}
           <div class="px-6 py-4">
             <div class="flex items-center gap-4">
               <div class="w-9 h-9 rounded-lg flex items-center justify-center flex-shrink-0 {{ 'bg-green-100' if key.is_active else 'bg-slate-100' }}">
@@ -302,6 +364,9 @@
               {% if key.allowed_company %}<span class="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-100 rounded text-[11px]">Locked to: {{ key.allowed_company }}</span>{% endif %}
               {% if key.allowed_email %}<span class="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-100 rounded text-[11px]">Email: {{ key.allowed_email }}</span>{% endif %}
               {% if key.allowed_email_domain %}<span class="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-100 rounded text-[11px]">Domain: {{ key.allowed_email_domain }}</span>{% endif %}
+              {% for pid in selected_projects %}
+              <span class="px-2 py-0.5 bg-cyan-50 text-cyan-700 border border-cyan-100 rounded text-[11px]">Project: {{ projects_by_id.get(pid, '#' ~ pid) if projects_by_id is defined else '#' ~ pid }}</span>
+              {% endfor %}
               {% if key.allow_internal_comments %}<span class="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-100 rounded text-[11px]">Internal notes allowed</span>{% endif %}
               {% if key.webhook_url and key.webhook_secret %}<span class="px-2 py-0.5 bg-indigo-50 text-indigo-700 border border-indigo-100 rounded text-[11px]">Webhook Active</span>
               {% elif key.webhook_url %}<span class="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-100 rounded text-[11px]">Webhook configured (no signing secret)</span>{% endif %}
@@ -335,10 +400,14 @@
                 </div>
                 {{ scope_checkboxes(selected_scopes, 'edit-' ~ key.id) }}
 
-                <div class="grid grid-cols-1 md:grid-cols-3 gap-3 border-t border-slate-200 pt-3">
+                <div class="border-t border-slate-200 pt-3">
+                  <p class="text-xs font-medium text-slate-600 mb-1">Client / Company lock (tick 1 or more, or leave all unticked for all companies)</p>
+                  {{ company_checkboxes(key_companies, 'edit-' ~ key.id) }}
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
                   <div>
-                    <label class="block text-xs font-medium text-slate-600 mb-1">Client / Company</label>
-                    <input type="text" name="allowed_company" list="api-key-companies" value="{{ key.allowed_company or '' }}"
+                    <label class="block text-xs font-medium text-slate-600 mb-1">Other companies (comma separated)</label>
+                    <input type="text" name="allowed_company" list="api-key-companies" value="{{ other_companies|join(', ') }}"
                            class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm">
                   </div>
                   <div>
@@ -351,6 +420,10 @@
                     <input type="text" name="allowed_email_domain" value="{{ key.allowed_email_domain or '' }}"
                            class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm">
                   </div>
+                </div>
+                <div>
+                  <p class="text-xs font-medium text-slate-600 mb-1">Project access lock (blank = all projects)</p>
+                  {{ project_checkboxes(selected_projects, 'edit-' ~ key.id) }}
                 </div>
                 <label class="flex items-start gap-2 text-xs text-slate-700">
                   <input type="checkbox" name="allow_internal_comments" value="true" {% if key.allow_internal_comments %}checked{% endif %}
@@ -412,9 +485,11 @@
         <p class="text-xs text-slate-500 mt-4 font-semibold">Common endpoints</p>
         <ul class="text-xs text-slate-600 space-y-2 mt-2">
           <li><code class="font-mono text-green-700">GET /api/v1/me</code></li>
-          <li><code class="font-mono text-green-700">GET /api/v1/tickets?updated_since=...&amp;include=comments,history</code></li>
+          <li><code class="font-mono text-green-700">GET /api/v1/projects?project_ids=1,2</code></li>
+          <li><code class="font-mono text-green-700">GET /api/v1/tasks?project_ids=1,2</code></li>
+          <li><code class="font-mono text-green-700">GET /api/v1/tickets?project_ids=1,2&amp;updated_since=...&amp;include=comments,history</code></li>
           <li><code class="font-mono text-green-700">GET /api/v1/comments</code> <span class="text-slate-400">(include_internal=true|false overrides the key default)</span></li>
-          <li><code class="font-mono text-blue-700">POST /api/v1/tickets</code> <span class="text-slate-400">(including external_ref)</span></li>
+          <li><code class="font-mono text-blue-700">POST /api/v1/tickets</code> <span class="text-slate-400">(including project_id, external_ref)</span></li>
           <li><code class="font-mono text-amber-700">PATCH /api/v1/tickets/{ticket_number}</code> <span class="text-slate-400">(status, priority, closing_notes, close_type, billing fields, external_ref)</span></li>
           <li><code class="font-mono text-indigo-700">POST /api/v1/tickets/{ticket_number}/comments</code> <span class="text-slate-400">(is_internal: true with permission)</span></li>
         </ul>

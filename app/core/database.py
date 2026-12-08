@@ -56,6 +56,7 @@ API_KEY_SCOPE_COLUMNS = (
     ("apikey", "allowed_company", "VARCHAR"),
     ("apikey", "allowed_email", "VARCHAR"),
     ("apikey", "allowed_email_domain", "VARCHAR"),
+    ("apikey", "allowed_project_ids", "VARCHAR"),
     ("apikey", "allow_internal_comments", "BOOLEAN NOT NULL DEFAULT 0"),
     ("apikey", "webhook_url", "VARCHAR"),
     ("apikey", "webhook_secret", "VARCHAR"),

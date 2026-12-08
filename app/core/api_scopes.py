@@ -12,7 +12,7 @@ import string
 from typing import Optional
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 
 from app.models.api_key import APIKey
 from app.models.ticket import Ticket
@@ -90,6 +90,29 @@ def has_ticket_filter(api_key: APIKey) -> bool:
                 _values(api_key.allowed_email_domain)))
 
 
+def parse_project_ids(raw: Optional[str]) -> Optional[tuple[int, ...]]:
+    """Parse comma-separated positive project IDs; None means all projects."""
+    seen: list[int] = []
+    for token in _values(raw):
+        if token.isdecimal():
+            pid = int(token)
+            if pid > 0 and pid not in seen:
+                seen.append(pid)
+    return tuple(seen) if seen else None
+
+
+def has_project_filter(api_key: APIKey) -> bool:
+    return parse_project_ids(getattr(api_key, "allowed_project_ids", None)) is not None
+
+
+def project_matches_key_scope(api_key: APIKey, project_id: Optional[int]) -> bool:
+    """Return True if the key allows access to ``project_id``."""
+    allowed = parse_project_ids(getattr(api_key, "allowed_project_ids", None))
+    if allowed is None:
+        return True
+    return project_id is not None and project_id in allowed
+
+
 # SQLite's lower(trim(x)) folds ASCII letters and strips literal spaces. Use
 # the same normalization in Python so list and single-ticket checks agree.
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
@@ -123,29 +146,40 @@ def _escape_like(value: str) -> str:
 
 
 def ticket_scope_sql_filter(api_key):
-    """A SQLAlchemy filter for tickets belonging to ANY configured identity.
+    """A SQLAlchemy filter for tickets belonging to ANY configured identity
+    and (when configured) ANY allowed project.
 
-    Company, exact email and email domain are OR-ed: a partner that supplies
-    either its company name or an @domain on the ticket is still its own
-    client, while every other company/email is excluded.
+    Company, exact email and email domain are OR-ed together; when
+    ``allowed_project_ids`` is also configured, both restrictions apply.
     """
-    parts = []
+    clauses = []
+    identity_parts = []
     companies = _companies(api_key)
     if companies:
-        parts.append(func.lower(func.trim(Ticket.guest_company)).in_(companies))
+        identity_parts.append(func.lower(func.trim(Ticket.guest_company)).in_(companies))
     emails = _emails(api_key)
     if emails:
-        parts.append(func.lower(func.trim(Ticket.guest_email)).in_(emails))
+        identity_parts.append(func.lower(func.trim(Ticket.guest_email)).in_(emails))
     for domain in _domains(api_key):
-        parts.append(func.lower(func.trim(Ticket.guest_email)).like(
+        identity_parts.append(func.lower(func.trim(Ticket.guest_email)).like(
             f"%@{_escape_like(domain)}", escape="\\"))
-    return or_(*parts) if parts else None
+    if identity_parts:
+        clauses.append(or_(*identity_parts))
+    allowed_projects = parse_project_ids(getattr(api_key, "allowed_project_ids", None))
+    if allowed_projects is not None:
+        clauses.append(Ticket.related_project_id.in_(allowed_projects))
+    if not clauses:
+        return None
+    return clauses[0] if len(clauses) == 1 else and_(*clauses)
 
 
 def ticket_matches_key_scope(
     api_key: APIKey, *, guest_company: Optional[str], guest_email: Optional[str],
+    project_id: Optional[int] = None,
 ) -> bool:
     """Python mirror of ``ticket_scope_sql_filter`` for single-ticket checks."""
+    if not project_matches_key_scope(api_key, project_id):
+        return False
     if not has_ticket_filter(api_key):
         return True
     company = _identity_key(guest_company or "")

@@ -40,8 +40,11 @@ from app.core.api_scopes import (
     INTERNAL_NOTE_HISTORY_MARKERS,
     can_access_internal_comments,
     configured_values,
+    has_project_filter,
     has_ticket_filter,
+    parse_project_ids,
     parse_scopes,
+    project_matches_key_scope,
     require_scope,
     resolve_include_internal,
     ticket_matches_key_scope,
@@ -132,6 +135,7 @@ class TicketCreateRequest(BaseModel):
     guest_office_number: Optional[str] = Field(None, max_length=100)
     # The partner's own work order / PABX reference, kept for two-way sync.
     external_ref: Optional[str] = Field(None, max_length=200)
+    project_id: Optional[int] = Field(None, gt=0)
 
 
 class TicketUpdateRequest(BaseModel):
@@ -159,7 +163,44 @@ class TicketCommentCreateRequest(BaseModel):
 class ArchiveDoneRequest(BaseModel):
     """Optional filters for the bot's 'archive everything finished' call."""
     project_id: Optional[int] = None
+    project_ids: Optional[list[int]] = None
     older_than_days: Optional[int] = Field(None, ge=0)
+
+
+def _parse_project_ids(
+    project_id: Optional[list[str]] = None,
+    project_ids: Optional[list[str]] = None,
+) -> Optional[tuple[int, ...]]:
+    """Parse repeated or comma-separated project ID query parameters."""
+    raw_items = list(project_id or ()) + list(project_ids or ())
+    if not raw_items:
+        return None
+    parsed: list[int] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            token = part.strip()
+            if not token:
+                continue
+            if not token.isdecimal() or int(token) <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="project_id: provide positive integer project id(s), e.g. 1 or 1,2",
+                )
+            pid = int(token)
+            if pid not in parsed:
+                parsed.append(pid)
+    return tuple(parsed) if parsed else None
+
+
+def _effective_project_ids(
+    api_key: APIKey,
+    requested: Optional[tuple[int, ...]],
+) -> Optional[tuple[int, ...]]:
+    """Combine caller-requested project IDs with the API key's project lock."""
+    allowed = parse_project_ids(getattr(api_key, "allowed_project_ids", None))
+    if allowed is not None and requested is not None:
+        return tuple(pid for pid in requested if pid in allowed)
+    return allowed if allowed is not None else requested
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +572,8 @@ async def list_tickets(
     status: Optional[str] = Query(None, description="Filter by status; several separated by commas"),
     priority: Optional[str] = Query(None, description="Filter by priority"),
     assigned_to: Optional[str] = Query(None, description="A user id, or 'none' for unassigned"),
-    project_id: Optional[int] = Query(None, description="Filter by project"),
+    project_id: Optional[list[str]] = Query(None, description="Filter by one or more project IDs"),
+    project_ids: Optional[list[str]] = Query(None, description="Filter by comma-separated or repeated project IDs"),
     guest_company: Optional[str] = Query(None, description="Only this client company"),
     guest_email: Optional[str] = Query(None, description="Only this client email address"),
     external_ref: Optional[str] = Query(None, description="Only this partner ticket reference"),
@@ -576,8 +618,9 @@ async def list_tickets(
             conditions.append(Ticket.assigned_to_id == int(assigned_to))
         else:
             raise HTTPException(status_code=400, detail="assigned_to: a user id, or 'none'")
-    if project_id is not None:
-        conditions.append(Ticket.related_project_id == project_id)
+    requested_projects = _parse_project_ids(project_id, project_ids)
+    if requested_projects is not None:
+        conditions.append(Ticket.related_project_id.in_(requested_projects))
     changed = _since(updated_since, "updated_since")
     if changed:
         conditions.append(_changed_since(changed, allow_internal))
@@ -637,6 +680,7 @@ async def get_ticket(
     # An out-of-scope ticket is indistinguishable from one that does not exist.
     if not ticket or not ticket_matches_key_scope(
         api_key, guest_company=ticket.guest_company, guest_email=ticket.guest_email,
+        project_id=ticket.related_project_id,
     ):
         raise HTTPException(status_code=404, detail="Ticket not found")
 
@@ -662,15 +706,28 @@ async def create_ticket(
 
     companies = configured_values(api_key.allowed_company)
     emails = configured_values(api_key.allowed_email)
+    allowed_projects = parse_project_ids(getattr(api_key, "allowed_project_ids", None))
     if not (payload.guest_company or "").strip() and len(companies) == 1:
         payload.guest_company = companies[0]
     if not (payload.guest_email or "").strip() and len(emails) == 1:
         payload.guest_email = emails[0]
+    if payload.project_id is None and allowed_projects is not None and len(allowed_projects) == 1:
+        payload.project_id = allowed_projects[0]
+    if has_project_filter(api_key) and not project_matches_key_scope(api_key, payload.project_id):
+        raise HTTPException(status_code=403,
+                            detail="API key is restricted to specific project scope")
     if has_ticket_filter(api_key) and not ticket_matches_key_scope(
         api_key, guest_company=payload.guest_company, guest_email=payload.guest_email,
+        project_id=payload.project_id,
     ):
         raise HTTPException(status_code=403,
                             detail="API key is restricted to specific client/email scope")
+    if payload.project_id is not None:
+        project_exists = (await db.execute(
+            select(Project.id).where(Project.id == payload.project_id, Project.workspace_id == workspace.id)
+        )).scalar_one_or_none()
+        if not project_exists:
+            raise HTTPException(status_code=404, detail="Project not found")
 
     for attempt in range(3):
         ticket = Ticket(
@@ -689,6 +746,7 @@ async def create_ticket(
             guest_company=payload.guest_company,
             guest_branch=payload.guest_branch,
             guest_office_number=payload.guest_office_number,
+            related_project_id=payload.project_id,
             external_ref=payload.external_ref,
             created_at=datetime.utcnow(),
         )
@@ -752,6 +810,7 @@ async def update_ticket(
     ).scalar_one_or_none()
     if not ticket or not ticket_matches_key_scope(
         api_key, guest_company=ticket.guest_company, guest_email=ticket.guest_email,
+        project_id=ticket.related_project_id,
     ):
         raise HTTPException(status_code=404, detail="Ticket not found")
 
@@ -857,6 +916,7 @@ async def create_ticket_comment(
     ).scalar_one_or_none()
     if not ticket or not ticket_matches_key_scope(
         api_key, guest_company=ticket.guest_company, guest_email=ticket.guest_email,
+        project_id=ticket.related_project_id,
     ):
         raise HTTPException(status_code=404, detail="Ticket not found")
     if payload.is_internal and not can_access_internal_comments(api_key):
@@ -980,7 +1040,8 @@ async def list_users(
 @router.get("/tasks")
 async def list_tasks(
     status: Optional[str] = Query(None, description="todo, in_progress, blocked, done; several separated by commas"),
-    project_id: Optional[int] = Query(None),
+    project_id: Optional[list[str]] = Query(None, description="Filter by one or more project IDs"),
+    project_ids: Optional[list[str]] = Query(None, description="Filter by comma-separated or repeated project IDs"),
     assignee_id: Optional[str] = Query(None, description="A user id, or 'none' for nobody"),
     updated_since: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=500),
@@ -994,8 +1055,9 @@ async def list_tasks(
     conditions = [Project.workspace_id == workspace.id]
     if status:
         conditions.append(Task.status.in_([s.strip() for s in status.split(",") if s.strip()]))
-    if project_id is not None:
-        conditions.append(Task.project_id == project_id)
+    effective_projects = _effective_project_ids(api_key, _parse_project_ids(project_id, project_ids))
+    if effective_projects is not None:
+        conditions.append(Task.project_id.in_(effective_projects))
     if assignee_id:
         if assignee_id.strip().lower() == "none":
             conditions.append(~exists().where(Assignment.task_id == Task.id))
@@ -1063,7 +1125,8 @@ async def list_tasks(
 
 @router.post("/tasks/archive-done")
 async def archive_done_tasks(
-    project_id: Optional[int] = Query(None),
+    project_id: Optional[list[str]] = Query(None),
+    project_ids: Optional[list[str]] = Query(None),
     older_than_days: Optional[int] = Query(None, ge=0),
     payload: Optional[ArchiveDoneRequest] = None,
     auth=Depends(require_api_key),
@@ -1077,15 +1140,26 @@ async def archive_done_tasks(
     api_key, workspace = auth
     require_scope(api_key, "tasks:write")
     body = payload or ArchiveDoneRequest()
-    project_id = body.project_id if body.project_id is not None else project_id
+    body_ids: list[int] = []
+    if body.project_id is not None:
+        if body.project_id <= 0:
+            raise HTTPException(status_code=400, detail="project_id: must be positive")
+        body_ids.append(body.project_id)
+    for pid in body.project_ids or ():
+        if pid <= 0:
+            raise HTTPException(status_code=400, detail="project_ids: must be positive")
+        if pid not in body_ids:
+            body_ids.append(pid)
+    requested_projects = tuple(body_ids) if body_ids else _parse_project_ids(project_id, project_ids)
+    effective_projects = _effective_project_ids(api_key, requested_projects)
     older_than_days = body.older_than_days if body.older_than_days is not None else older_than_days
 
     conditions = [Project.workspace_id == workspace.id,
                   Task.status == TaskStatus.done, Task.is_archived == False]  # noqa: E712
-    if project_id is not None:
+    if effective_projects is not None:
         # The workspace join above stays in force, so a project id from another
         # company simply matches no rows instead of widening the caller's scope.
-        conditions.append(Task.project_id == project_id)
+        conditions.append(Task.project_id.in_(effective_projects))
     if older_than_days is not None:
         finished_at = func.coalesce(Task.completed_at, Task.archived_at)
         conditions.append(finished_at < datetime.utcnow() - timedelta(days=older_than_days))
@@ -1125,7 +1199,7 @@ async def archive_task(
         select(Task).join(Project, Project.id == Task.project_id).where(
             Task.id == task_id, Project.workspace_id == workspace.id)
     )).scalar_one_or_none()
-    if not task:
+    if not task or not project_matches_key_scope(api_key, task.project_id):
         raise HTTPException(status_code=404, detail="Task not found")
 
     if not task.is_archived:
@@ -1153,6 +1227,8 @@ async def archive_task(
 @router.get("/projects")
 async def list_projects(
     include_archived: bool = Query(False),
+    project_id: Optional[list[str]] = Query(None, description="Filter by one or more project IDs"),
+    project_ids: Optional[list[str]] = Query(None, description="Filter by comma-separated or repeated project IDs"),
     auth=Depends(require_api_key),
     db: AsyncSession = Depends(get_session),
 ):
@@ -1162,6 +1238,9 @@ async def list_projects(
     query = select(Project).where(Project.workspace_id == workspace.id)
     if not include_archived:
         query = query.where(Project.is_archived == False)
+    effective_projects = _effective_project_ids(api_key, _parse_project_ids(project_id, project_ids))
+    if effective_projects is not None:
+        query = query.where(Project.id.in_(effective_projects))
     projects = (await db.execute(query.order_by(Project.id))).scalars().all()
     ids = [p.id for p in projects]
     today = local_today(workspace_zone(workspace))
@@ -1203,6 +1282,8 @@ async def list_time_entries(
     since: Optional[str] = Query(None, description="Default: 30 days ago"),
     until: Optional[str] = Query(None, description="Default: now"),
     user_id: Optional[int] = Query(None),
+    project_id: Optional[list[str]] = Query(None, description="Filter by one or more project IDs"),
+    project_ids: Optional[list[str]] = Query(None, description="Filter by comma-separated or repeated project IDs"),
     limit: int = Query(500, ge=1, le=2000),
     offset: int = Query(0, ge=0),
     auth=Depends(require_api_key),
@@ -1212,6 +1293,7 @@ async def list_time_entries(
     overlap the period. Running timers count up to now."""
     api_key, workspace = auth
     require_scope(api_key, "time:read")
+    effective_projects = _effective_project_ids(api_key, _parse_project_ids(project_id, project_ids))
     now = datetime.utcnow()
     start = _since(since, "since") or now - timedelta(days=30)
     end = _since(until, "until") or now
@@ -1231,26 +1313,33 @@ async def list_time_entries(
     key_scope = ticket_scope_sql_filter(api_key)
     if key_scope is not None:
         ticket_entries = ticket_entries.where(key_scope)
+    if effective_projects is not None:
+        ticket_entries = ticket_entries.where(Ticket.related_project_id.in_(effective_projects))
     for e, number in (await db.execute(ticket_entries)).all():
         rows.append(("ticket", e, {"id": e.ticket_id, "ticket_number": number}, None))
 
     if not has_ticket_filter(api_key):
-        for e, title, project_id in (await db.execute(
+        task_cond = [Project.workspace_id == workspace.id, *overlaps(TaskTimeEntry)]
+        if effective_projects is not None:
+            task_cond.append(Task.project_id.in_(effective_projects))
+        for e, title, pid in (await db.execute(
             select(TaskTimeEntry, Task.title, Task.project_id).join(Task, Task.id == TaskTimeEntry.task_id)
             .join(Project, Project.id == Task.project_id)
-            .where(Project.workspace_id == workspace.id, *overlaps(TaskTimeEntry))
+            .where(*task_cond)
         )).all():
-            rows.append(("task", e, None, {"id": e.task_id, "title": title, "project_id": project_id}))
+            rows.append(("task", e, None, {"id": e.task_id, "title": title, "project_id": pid}))
         manual_cond = [Project.workspace_id == workspace.id,
                        TimeLog.logged_at >= start, TimeLog.logged_at < end]
         if user_id is not None:
             manual_cond.append(TimeLog.user_id == user_id)
-        for log, title, project_id in (await db.execute(
+        if effective_projects is not None:
+            manual_cond.append(Task.project_id.in_(effective_projects))
+        for log, title, pid in (await db.execute(
             select(TimeLog, Task.title, Task.project_id).join(Task, Task.id == TimeLog.task_id)
             .join(Project, Project.id == Task.project_id).where(*manual_cond)
         )).all():
             rows.append(("manual", log, None,
-                         {"id": log.task_id, "title": title, "project_id": project_id}))
+                         {"id": log.task_id, "title": title, "project_id": pid}))
 
     users = await _users(db, workspace.id, {r[1].user_id for r in rows})
     out = []
@@ -1286,6 +1375,11 @@ async def overview(
     api_key, workspace = auth
     require_scope(api_key, "overview:read")
     data = await build_overview(db, workspace)
+    allowed_projects = parse_project_ids(getattr(api_key, "allowed_project_ids", None))
+    overview_projects = (
+        [p for p in data["projects"] if p.get("id") in allowed_projects]
+        if allowed_projects is not None else data["projects"]
+    )
     return JSONResponse(_jsonable({
         "generated_at": datetime.utcnow(),
         "open_tickets": data["open_tickets"],
@@ -1303,7 +1397,7 @@ async def overview(
         "last_7_days": data["last_week"],
         "still_assigned_to_deactivated": data["left_behind"],
         "team": data["team"],
-        "projects": data["projects"],
+        "projects": overview_projects,
     }))
 
 
@@ -1319,6 +1413,7 @@ async def api_key_identity(auth=Depends(require_api_key)):
     """
     api_key, workspace = auth
     scopes = parse_scopes(api_key.scopes)
+    allowed_projects = parse_project_ids(getattr(api_key, "allowed_project_ids", None))
     return JSONResponse({
         "key_name": api_key.name,
         "key_prefix": api_key.key_prefix,
@@ -1327,6 +1422,7 @@ async def api_key_identity(auth=Depends(require_api_key)):
         "allowed_company": api_key.allowed_company,
         "allowed_email": api_key.allowed_email,
         "allowed_email_domain": api_key.allowed_email_domain,
+        "allowed_project_ids": list(allowed_projects) if allowed_projects is not None else None,
         "allow_internal_comments": bool(api_key.allow_internal_comments),
         "can_access_internal_comments": can_access_internal_comments(api_key),
         "webhook_configured": bool(api_key.webhook_url),

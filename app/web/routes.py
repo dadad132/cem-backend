@@ -20726,6 +20726,7 @@ class _APIKeyFormValues(NamedTuple):
     allowed_company: Optional[str]
     allowed_email: Optional[str]
     allowed_email_domain: Optional[str]
+    allowed_project_ids: Optional[str]
     allow_internal_comments: bool
     webhook: _WebhookConfig
     error: Optional[str]
@@ -20799,15 +20800,68 @@ async def _validated_webhook(
                           shown_secret, None)
 
 
+async def _validated_project_ids(
+    db: AsyncSession, workspace_id: int, raw_ids,
+) -> tuple[Optional[str], Optional[str]]:
+    """Validate optional multi-select project IDs within the admin's workspace."""
+    items = list(raw_ids) if isinstance(raw_ids, (list, tuple)) else []
+    selected: list[int] = []
+    for item in items:
+        for part in str(item).split(','):
+            token = part.strip()
+            if not token:
+                continue
+            if not token.isdecimal() or int(token) <= 0:
+                return None, 'Project selection contains an invalid project ID'
+            pid = int(token)
+            if pid not in selected:
+                selected.append(pid)
+    if not selected:
+        return None, None
+    found = set((await db.execute(
+        select(Project.id).where(Project.workspace_id == workspace_id, Project.id.in_(selected))
+    )).scalars().all())
+    if len(found) != len(selected):
+        return None, 'Selected project was not found in this workspace'
+    return ','.join(str(pid) for pid in selected), None
+
+
+def _merge_company_selection(selected, typed) -> str:
+    """Join ticked company names and typed comma-separated names.
+
+    Names are deduplicated case-insensitively, keeping the first spelling, so a
+    key can be locked to several client companies at once.
+    """
+    merged: list[str] = []
+    seen: set[str] = set()
+    ticked = list(selected) if isinstance(selected, (list, tuple)) else []
+    typed = typed if isinstance(typed, str) else ''
+    for raw in ticked + [typed]:
+        for part in str(raw).split(','):
+            name = part.strip()
+            if name and name.lower() not in seen:
+                seen.add(name.lower())
+                merged.append(name)
+    return ', '.join(merged)
+
+
 async def _parse_api_key_form(
     name, access_mode, scopes, allowed_company, allowed_email, allowed_email_domain,
     allow_internal_comments, webhook_url, webhook_secret, webhook_events, *,
+    db: Optional[AsyncSession] = None, workspace_id: Optional[int] = None,
+    allowed_project_ids=None,
     current_secret=None, rotate_webhook_secret=False, clear_webhook_secret=False,
     generate_webhook_secret=False,
 ) -> _APIKeyFormValues:
     """Normalize and validate the create/edit form in one place."""
     clean_name = (name or '').strip()
     stored_scopes, scope_error = _validated_scopes(access_mode, scopes)
+    if db is not None and workspace_id is not None:
+        stored_projects, project_error = await _validated_project_ids(
+            db, workspace_id, allowed_project_ids
+        )
+    else:
+        stored_projects, project_error = None, None
     webhook = await _validated_webhook(
         webhook_url, webhook_secret, webhook_events, current_secret=current_secret,
         rotate=rotate_webhook_secret, clear=clear_webhook_secret,
@@ -20815,13 +20869,14 @@ async def _parse_api_key_form(
     )
     name_error = None if clean_name else 'Key name is required'
     errors = ': '.join(
-        message for message in (name_error, scope_error, webhook.error) if message
+        message for message in (name_error, scope_error, project_error, webhook.error) if message
     ) or None
     return _APIKeyFormValues(
         name=clean_name, scopes=stored_scopes,
         allowed_company=_optional_text(allowed_company),
         allowed_email=_optional_text(allowed_email, lower=True),
         allowed_email_domain=_optional_text(allowed_email_domain, lower=True, strip_at=True),
+        allowed_project_ids=stored_projects,
         allow_internal_comments=bool(allow_internal_comments),
         webhook=webhook, error=errors,
     )
@@ -20834,6 +20889,7 @@ def _apply_api_key_form(api_key, values: _APIKeyFormValues) -> None:
     api_key.allowed_company = values.allowed_company
     api_key.allowed_email = values.allowed_email
     api_key.allowed_email_domain = values.allowed_email_domain
+    api_key.allowed_project_ids = values.allowed_project_ids
     api_key.allow_internal_comments = values.allow_internal_comments
     api_key.webhook_url = values.webhook.url
     api_key.webhook_secret = values.webhook.secret
@@ -20868,6 +20924,10 @@ async def web_admin_api_keys(request: Request, db: AsyncSession = Depends(get_se
     keys = (await db.execute(
         select(APIKey).where(APIKey.workspace_id == user.workspace_id).order_by(APIKey.created_at.desc())
     )).scalars().all()
+    projects = (await db.execute(
+        select(Project).where(Project.workspace_id == user.workspace_id)
+        .order_by(Project.is_archived.asc(), Project.name.asc(), Project.id.asc())
+    )).scalars().all()
 
     new_key = request.session.pop('new_api_key', None)
     new_webhook_secret = request.session.pop('new_webhook_secret', None)
@@ -20877,6 +20937,7 @@ async def web_admin_api_keys(request: Request, db: AsyncSession = Depends(get_se
     response = templates.TemplateResponse('admin/api_keys.html', {
         'request': request, 'user': user, 'workspace': workspace,
         'keys': keys, 'companies': await _workspace_company_names(db, user.workspace_id),
+        'projects': projects, 'projects_by_id': {str(p.id): p.name for p in projects},
         'new_key': new_key, 'new_webhook_secret': new_webhook_secret,
         'success_message': success_message, 'error_message': error_message,
     })
@@ -20895,6 +20956,8 @@ async def web_admin_api_keys_create(
     allowed_company: str = Form(''),
     allowed_email: str = Form(''),
     allowed_email_domain: str = Form(''),
+    allowed_project_ids: list[str] = Form(default_factory=list),
+    allowed_companies: list[str] = Form(default_factory=list),
     allow_internal_comments: bool = Form(False),
     webhook_url: str = Form(''),
     webhook_secret: str = Form(''),
@@ -20906,8 +20969,11 @@ async def web_admin_api_keys_create(
         return redirect
 
     values = await _parse_api_key_form(
-        name, access_mode, scopes, allowed_company, allowed_email, allowed_email_domain,
+        name, access_mode, scopes,
+        _merge_company_selection(allowed_companies, allowed_company),
+        allowed_email, allowed_email_domain,
         allow_internal_comments, webhook_url, webhook_secret, webhook_events,
+        db=db, workspace_id=user.workspace_id, allowed_project_ids=allowed_project_ids,
         generate_webhook_secret=True,
     )
     if values.error:
@@ -20948,6 +21014,8 @@ async def web_admin_api_keys_update(
     allowed_company: str = Form(''),
     allowed_email: str = Form(''),
     allowed_email_domain: str = Form(''),
+    allowed_project_ids: list[str] = Form(default_factory=list),
+    allowed_companies: list[str] = Form(default_factory=list),
     allow_internal_comments: bool = Form(False),
     webhook_url: str = Form(''),
     webhook_secret: str = Form(''),
@@ -20969,8 +21037,11 @@ async def web_admin_api_keys_update(
         raise HTTPException(status_code=404, detail='API key not found')
 
     values = await _parse_api_key_form(
-        name, access_mode, scopes, allowed_company, allowed_email, allowed_email_domain,
+        name, access_mode, scopes,
+        _merge_company_selection(allowed_companies, allowed_company),
+        allowed_email, allowed_email_domain,
         allow_internal_comments, webhook_url, webhook_secret, webhook_events,
+        db=db, workspace_id=user.workspace_id, allowed_project_ids=allowed_project_ids,
         current_secret=key.webhook_secret, rotate_webhook_secret=webhook_secret_rotate,
         clear_webhook_secret=webhook_secret_clear,
     )

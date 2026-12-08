@@ -22,6 +22,7 @@ class APIKey(SQLModel, table=True):
     allowed_company: Optional[str] = Field(default=None)      # client company name(s)
     allowed_email: Optional[str] = Field(default=None)        # client email address(es)
     allowed_email_domain: Optional[str] = Field(default=None) # email domain(s), @ optional
+    allowed_project_ids: Optional[str] = Field(default=None)  # comma-separated project ID(s)
     allow_internal_comments: bool = Field(default=False)
     webhook_url: Optional[str] = Field(default=None)
     webhook_secret: Optional[str] = Field(default=None)
