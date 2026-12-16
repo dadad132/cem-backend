@@ -1,0 +1,340 @@
+"""Microsoft 365 and Gmail as mail types for incoming email accounts.
+
+The admin Email Accounts page (Incoming Email Accounts) offers IMAP, POP3,
+Microsoft 365 and Gmail. Microsoft 365 signs in with OAuth2 client
+credentials and IMAP XOAUTH2 instead of a password.
+"""
+from __future__ import annotations
+
+import io
+import json
+import urllib.error
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlmodel import SQLModel, select
+
+from app.core import microsoft365_mail as ms
+from app.models.incoming_email_account import IncomingEmailAccount
+from app.models.project import Project
+from app.models.user import User
+from app.models.workspace import Workspace
+
+
+# ---------------------------------------------------------------- helpers
+
+def test_normalize_protocol_names():
+    assert ms.normalize_protocol(None) == "imap"
+    assert ms.normalize_protocol("IMAP") == "imap"
+    assert ms.normalize_protocol("POP3") == "pop3"
+    assert ms.normalize_protocol("gmail") == "gmail"
+    assert ms.normalize_protocol("microsoft365") == "microsoft365"
+    assert ms.normalize_protocol("Office365") == "microsoft365"
+    assert ms.is_microsoft365("microsoft365")
+    assert not ms.is_microsoft365("gmail")
+
+
+def test_provider_defaults():
+    assert ms.apply_provider_defaults("microsoft365", "", None, False, "", "support@contoso.com") == (
+        "microsoft365", "outlook.office365.com", 993, True, "support@contoso.com",
+    )
+    assert ms.apply_provider_defaults("gmail", "", 993, True, "a@gmail.com", "a@gmail.com")[:4] == (
+        "gmail", "imap.gmail.com", 993, True,
+    )
+    # IMAP and POP3 keep what the admin typed
+    assert ms.apply_provider_defaults("pop3", "mail.example.com", 995, True, "u", "u@example.com") == (
+        "pop3", "mail.example.com", 995, True, "u",
+    )
+    assert ms.apply_provider_defaults("imap", "mail.example.com", 143, False, "u", "u") == (
+        "imap", "mail.example.com", 143, False, "u",
+    )
+
+
+def test_xoauth2_string_format():
+    assert ms.xoauth2_string("box@contoso.com", "tok") == b"user=box@contoso.com\x01auth=Bearer tok\x01\x01"
+
+
+class _Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_get_access_token_uses_client_credentials(monkeypatch):
+    ms._token_cache.clear()
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["url"] = req.full_url
+        seen["body"] = req.data.decode()
+        return _Resp(json.dumps({"access_token": "abc", "expires_in": 3600}).encode())
+
+    monkeypatch.setattr(ms.urllib.request, "urlopen", fake_urlopen)
+    assert ms.get_access_token("tenant-1", "client-1", "s3cret") == "abc"
+    assert seen["url"] == "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token"
+    assert "grant_type=client_credentials" in seen["body"]
+    assert "outlook.office365.com%2F.default" in seen["body"]
+    # cached: a second call does not go to Microsoft again
+    monkeypatch.setattr(ms.urllib.request, "urlopen", lambda *a, **k: pytest.fail("should be cached"))
+    assert ms.get_access_token("tenant-1", "client-1", "s3cret") == "abc"
+
+
+def test_get_access_token_reports_microsoft_error(monkeypatch):
+    ms._token_cache.clear()
+
+    def fake_urlopen(req, timeout=None):
+        body = json.dumps({"error": "invalid_client", "error_description": "AADSTS7000215: Invalid client secret.\r\nTrace"}).encode()
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(ms.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(ms.Microsoft365AuthError) as err:
+        ms.get_access_token("t", "c", "wrong")
+    assert "AADSTS7000215" in str(err.value)
+    assert "wrong" not in str(err.value)
+
+
+def test_get_access_token_requires_all_fields():
+    with pytest.raises(ms.Microsoft365AuthError) as err:
+        ms.get_access_token("", "client", "")
+    assert "tenant" in str(err.value) and "secret" in str(err.value)
+
+
+class FakeIMAP:
+    def __init__(self):
+        self.calls = []
+
+    def login(self, user, password):
+        self.calls.append(("login", user, password))
+
+    def authenticate(self, mechanism, authobject):
+        self.calls.append(("authenticate", mechanism, authobject(b"")))
+
+
+def test_login_imap_for_account_picks_oauth_only_for_microsoft365(monkeypatch):
+    monkeypatch.setattr(ms, "get_access_token", lambda t, c, s: "tok")
+    m = FakeIMAP()
+    ms.login_imap_for_account(m, "imap", "u", "p")
+    ms.login_imap_for_account(m, "gmail", "g", "app-pass")
+    ms.login_imap_for_account(m, "microsoft365", "box@contoso.com", "", "t", "c", "s")
+    assert m.calls == [
+        ("login", "u", "p"),
+        ("login", "g", "app-pass"),
+        ("authenticate", "XOAUTH2", b"user=box@contoso.com\x01auth=Bearer tok\x01\x01"),
+    ]
+
+
+def test_email_accounts_template_offers_four_mail_types():
+    from pathlib import Path
+
+    html = Path("app/templates/admin/email_accounts.html").read_text()
+    for value in ('value="imap"', 'value="pop3"', 'value="microsoft365"', 'value="gmail"'):
+        assert html.count(value) >= 2, value  # add form and edit form
+    for field in ("ms365_tenant_id", "ms365_client_id", "ms365_client_secret"):
+        assert html.count(f'name="{field}"') >= 2, field
+
+
+# ---------------------------------------------------------------- routes
+
+class FakeForm(dict):
+    pass
+
+
+def _request(user_id, form=None):
+    async def _form():
+        return FakeForm(form or {})
+
+    return SimpleNamespace(
+        session={"user_id": user_id},
+        state=SimpleNamespace(),
+        headers={},
+        form=_form,
+        url=SimpleNamespace(path="/web/admin/email-accounts", scheme="https", netloc="crm.test"),
+        query_params={},
+    )
+
+
+async def _seed(tmp_path):
+    import app.models  # noqa: F401
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'ms365.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+    db = AsyncSession(engine, expire_on_commit=False)
+    ws = Workspace(name="Acme", timezone="UTC")
+    db.add(ws)
+    await db.flush()
+    admin = User(username="admin", full_name="Admin", hashed_password="x", email="admin@acme.test",
+                 workspace_id=ws.id, is_admin=True, is_active=True)
+    db.add(admin)
+    await db.flush()
+    project = Project(name="Support", workspace_id=ws.id, owner_id=admin.id, is_archived=False)
+    db.add(project)
+    await db.commit()
+    return db, admin, project
+
+
+@pytest.mark.asyncio
+async def test_add_microsoft365_account_saves_oauth_settings(tmp_path):
+    from app.web.routes import web_admin_email_accounts_add
+
+    db, admin, project = await _seed(tmp_path)
+    req = _request(admin.id, {
+        "name": "M365 Support",
+        "email_address": "support@contoso.com",
+        "project_id": str(project.id),
+        "protocol": "microsoft365",
+        "ms365_tenant_id": "tenant-1",
+        "ms365_client_id": "client-1",
+        "ms365_client_secret": "secret-1",
+        "skip_test": "on",
+        "default_priority": "medium",
+        "default_category": "support",
+    })
+    await web_admin_email_accounts_add(req, db)
+    assert req.session.get("flash_type") == "success", req.session.get("flash_message")
+    acct = (await db.execute(select(IncomingEmailAccount))).scalars().one()
+    assert acct.protocol == "microsoft365"
+    assert acct.imap_host == "outlook.office365.com"
+    assert acct.imap_port == 993 and acct.imap_use_ssl is True
+    assert acct.imap_username == "support@contoso.com"
+    assert (acct.ms365_tenant_id, acct.ms365_client_id, acct.ms365_client_secret) == ("tenant-1", "client-1", "secret-1")
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_add_microsoft365_without_app_details_is_rejected(tmp_path):
+    from app.web.routes import web_admin_email_accounts_add
+
+    db, admin, project = await _seed(tmp_path)
+    req = _request(admin.id, {
+        "name": "M365",
+        "email_address": "support@contoso.com",
+        "project_id": str(project.id),
+        "protocol": "microsoft365",
+        "ms365_tenant_id": "tenant-1",
+        "skip_test": "on",
+    })
+    await web_admin_email_accounts_add(req, db)
+    assert req.session.get("flash_type") == "error"
+    assert (await db.execute(select(IncomingEmailAccount))).scalars().all() == []
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_add_gmail_account_gets_gmail_server(tmp_path):
+    from app.web.routes import web_admin_email_accounts_add
+
+    db, admin, project = await _seed(tmp_path)
+    req = _request(admin.id, {
+        "name": "Gmail",
+        "email_address": "help@gmail.com",
+        "project_id": str(project.id),
+        "protocol": "gmail",
+        "imap_username": "help@gmail.com",
+        "imap_password": "app-password",
+        "imap_use_ssl": "on",
+        "skip_test": "on",
+    })
+    await web_admin_email_accounts_add(req, db)
+    assert req.session.get("flash_type") == "success", req.session.get("flash_message")
+    acct = (await db.execute(select(IncomingEmailAccount))).scalars().one()
+    assert acct.protocol == "gmail"
+    assert acct.imap_host == "imap.gmail.com" and acct.imap_port == 993
+    assert acct.ms365_client_secret is None
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_update_switches_imap_account_to_microsoft365(tmp_path, monkeypatch):
+    import imaplib
+    from app.web.routes import web_admin_email_accounts_update
+
+    db, admin, project = await _seed(tmp_path)
+    acct = IncomingEmailAccount(
+        workspace_id=admin.workspace_id, name="Old", email_address="support@contoso.com",
+        project_id=project.id, protocol="imap", imap_host="mail.contoso.com", imap_port=993,
+        imap_username="support@contoso.com", imap_password="pw", imap_use_ssl=True,
+    )
+    db.add(acct)
+    await db.commit()
+    await db.refresh(acct)
+
+    logins = []
+
+    class FakeConn:
+        def __init__(self, host, port, *a, **k):
+            logins.append(("connect", host, port))
+
+        def authenticate(self, mechanism, authobject):
+            logins.append(("authenticate", mechanism))
+
+        def login(self, u, p):
+            logins.append(("login", u))
+
+        def select(self, folder):
+            return "OK", [b"1"]
+
+        def close(self):
+            pass
+
+        def logout(self):
+            pass
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeConn)
+    monkeypatch.setattr(ms, "get_access_token", lambda t, c, s: "tok")
+
+    req = _request(admin.id, {
+        "name": "Old",
+        "email_address": "support@contoso.com",
+        "project_id": str(project.id),
+        "protocol": "microsoft365",
+        "imap_host": "mail.contoso.com",
+        "imap_port": "993",
+        "imap_username": "support@contoso.com",
+        "imap_use_ssl": "on",
+        "is_active": "on",
+        "ms365_tenant_id": "tenant-2",
+        "ms365_client_id": "client-2",
+        "ms365_client_secret": "secret-2",
+    })
+    await web_admin_email_accounts_update(acct.id, req, db)
+    assert req.session.get("flash_type") == "success", req.session.get("flash_message")
+    await db.refresh(acct)
+    assert acct.protocol == "microsoft365"
+    assert acct.imap_host == "outlook.office365.com"
+    assert acct.ms365_tenant_id == "tenant-2" and acct.ms365_client_secret == "secret-2"
+    assert ("connect", "outlook.office365.com", 993) in logins
+    assert ("authenticate", "XOAUTH2") in logins
+    assert not any(c[0] == "login" for c in logins)
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_adds_microsoft365_columns_to_existing_table(tmp_path, monkeypatch):
+    import sqlite3
+    from app.core import database
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE incoming_email_account (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, "
+        "name VARCHAR NOT NULL, email_address VARCHAR NOT NULL, protocol VARCHAR NOT NULL, "
+        "imap_host VARCHAR NOT NULL, imap_port INTEGER NOT NULL, imap_username VARCHAR NOT NULL, "
+        "imap_password VARCHAR NOT NULL, imap_use_ssl BOOLEAN NOT NULL, is_active BOOLEAN NOT NULL, "
+        "default_priority VARCHAR NOT NULL, default_category VARCHAR NOT NULL, created_at DATETIME, updated_at DATETIME)"
+    )
+    conn.commit()
+    conn.close()
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    monkeypatch.setattr(database, "engine", engine)
+    await database.init_models()
+    await engine.dispose()
+
+    conn = sqlite3.connect(path)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(incoming_email_account)")}
+    conn.close()
+    assert {"ms365_tenant_id", "ms365_client_id", "ms365_client_secret"} <= cols

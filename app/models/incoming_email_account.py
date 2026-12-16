@@ -25,7 +25,7 @@ class IncomingEmailAccount(SQLModel, table=True):
     project_id: Optional[int] = Field(default=None, foreign_key="project.id", index=True)
     
     # Mail Server Settings (IMAP or POP3)
-    protocol: str = Field(default="imap")  # 'imap' or 'pop3'
+    protocol: str = Field(default="imap")  # 'imap', 'pop3', 'gmail' or 'microsoft365'
     imap_host: str
     imap_port: int = Field(default=993)
     imap_username: str
@@ -45,6 +45,14 @@ class IncomingEmailAccount(SQLModel, table=True):
     # because a mailbox can renumber, which invalidates the mark.
     imap_uid_state: Optional[str] = Field(default=None)
 
+    # Microsoft 365 (protocol 'microsoft365'): OAuth2 client credentials from an
+    # Azure app registration. The mailbox is imap_username; IMAP is always
+    # outlook.office365.com:993 over SSL. Columns are added on startup for
+    # existing databases (see app/core/database.py).
+    ms365_tenant_id: Optional[str] = Field(default=None)
+    ms365_client_id: Optional[str] = Field(default=None)
+    ms365_client_secret: Optional[str] = Field(default=None)
+
     # Timestamps
     last_checked_at: Optional[datetime] = Field(default=None)
     created_at: datetime = Field(default_factory=datetime.utcnow)
@@ -56,7 +64,7 @@ class IncomingEmailAccountCreate(SQLModel):
     name: str
     email_address: str
     project_id: Optional[int] = None
-    protocol: str = "imap"  # 'imap' or 'pop3'
+    protocol: str = "imap"  # 'imap', 'pop3', 'gmail' or 'microsoft365'
     imap_host: str
     imap_port: int = 993
     imap_username: str
@@ -72,7 +80,7 @@ class IncomingEmailAccountUpdate(SQLModel):
     name: Optional[str] = None
     email_address: Optional[str] = None
     project_id: Optional[int] = None
-    protocol: Optional[str] = None  # 'imap' or 'pop3'
+    protocol: Optional[str] = None  # 'imap', 'pop3', 'gmail' or 'microsoft365'
     imap_host: Optional[str] = None
     imap_port: Optional[int] = None
     imap_username: Optional[str] = None

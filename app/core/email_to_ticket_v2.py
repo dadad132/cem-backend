@@ -1916,6 +1916,10 @@ async def process_email_account(db: AsyncSession, account, *, llm_caller=None) -
     imap_password = account.imap_password
     imap_use_ssl = account.imap_use_ssl
     protocol = getattr(account, 'protocol', 'imap')  # Default to IMAP for backward compatibility
+    # Microsoft 365 signs in with OAuth2 (XOAUTH2) instead of a password
+    ms365_tenant_id = getattr(account, 'ms365_tenant_id', None)
+    ms365_client_id = getattr(account, 'ms365_client_id', None)
+    ms365_client_secret = getattr(account, 'ms365_client_secret', None)
     default_priority = account.default_priority
     default_category = account.default_category
     auto_assign_to_user_id = account.auto_assign_to_user_id
@@ -1997,7 +2001,11 @@ async def process_email_account(db: AsyncSession, account, *, llm_caller=None) -
                         # Server doesn't support STARTTLS, continue without encryption
                         _syslog('WARNING', 'Email Account', f'STARTTLS failed for {imap_host}', str(e)[:200], workspace_id)
                 
-                mail.login(imap_username, imap_password)
+                from app.core.microsoft365_mail import login_imap_for_account
+                login_imap_for_account(
+                    mail, protocol, imap_username, imap_password,
+                    ms365_tenant_id, ms365_client_id, ms365_client_secret,
+                )
                 _syslog('INFO', 'Email Account', f'IMAP connected to {imap_host}:{effective_port}', f'SSL={effective_ssl}', workspace_id)
                 
                 # Check multiple folders - INBOX plus Gmail-specific folders

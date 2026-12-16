@@ -5968,8 +5968,12 @@ async def web_admin_email_diagnose(request: Request, db: AsyncSession = Depends(
         acct_user = account.imap_username
         acct_pass = account.imap_password
         acct_protocol = getattr(account, 'protocol', 'imap')
+        acct_ms_tenant = getattr(account, 'ms365_tenant_id', None)
+        acct_ms_client = getattr(account, 'ms365_client_id', None)
+        acct_ms_secret = getattr(account, 'ms365_client_secret', None)
         
-        def test_account(h=acct_host, p=acct_port, ssl_on=acct_ssl, u=acct_user, pw=acct_pass, proto=acct_protocol):
+        def test_account(h=acct_host, p=acct_port, ssl_on=acct_ssl, u=acct_user, pw=acct_pass, proto=acct_protocol,
+                         acct_ms_tenant=acct_ms_tenant, acct_ms_client=acct_ms_client, acct_ms_secret=acct_ms_secret):
             step = "initializing"
             try:
                 _socket.setdefaulttimeout(15)
@@ -5998,7 +6002,8 @@ async def web_admin_email_diagnose(request: Request, db: AsyncSession = Depends(
                             pass
                     
                     step = f"authenticating as {u}"
-                    m.login(u, pw)
+                    from app.core.microsoft365_mail import login_imap_for_account
+                    login_imap_for_account(m, proto, u, pw, acct_ms_tenant, acct_ms_client, acct_ms_secret)
                     m.select('INBOX')
                     
                     from datetime import datetime as dt3, timedelta as td3
@@ -6424,14 +6429,34 @@ async def web_admin_email_accounts_add(
     form = await request.form()
     
     # Extract form data
-    imap_host = form.get('imap_host')
-    imap_port = int(form.get('imap_port', 993))
-    imap_username = form.get('imap_username')
-    imap_password = form.get('imap_password')
-    imap_use_ssl = form.get('imap_use_ssl') == 'on'
+    from app.core.microsoft365_mail import (
+        apply_provider_defaults, is_microsoft365, login_imap_for_account, Microsoft365AuthError,
+    )
+
+    protocol, imap_host, imap_port, imap_use_ssl, imap_username = apply_provider_defaults(
+        form.get('protocol', 'imap'),
+        form.get('imap_host'),
+        int(form.get('imap_port') or 993),
+        form.get('imap_use_ssl') == 'on',
+        form.get('imap_username'),
+        form.get('email_address'),
+    )
+    imap_password = form.get('imap_password') or ''
     skip_test = form.get('skip_test') == 'on'
-    protocol = form.get('protocol', 'imap')  # 'imap' or 'pop3'
-    
+    ms365_tenant_id = (form.get('ms365_tenant_id') or '').strip() or None
+    ms365_client_id = (form.get('ms365_client_id') or '').strip() or None
+    ms365_client_secret = form.get('ms365_client_secret') or None
+    if is_microsoft365(protocol) and not (ms365_tenant_id and ms365_client_id and ms365_client_secret):
+        request.session['flash_message'] = (
+            "✗ Microsoft 365 needs the Directory (tenant) ID, Application (client) ID and client secret."
+        )
+        request.session['flash_type'] = 'error'
+        return RedirectResponse('/web/admin/email-accounts', status_code=303)
+    if not imap_host or not imap_username:
+        request.session['flash_message'] = "✗ Mail server and username are required."
+        request.session['flash_type'] = 'error'
+        return RedirectResponse('/web/admin/email-accounts', status_code=303)
+
     test_error = None
     
     # Test mail connection before saving (unless skip_test is checked)
@@ -6483,7 +6508,10 @@ async def web_admin_email_accounts_add(
                         step = "continuing without STARTTLS"
                 
                 step = f"authenticating as {imap_username}"
-                mail.login(imap_username, imap_password)
+                login_imap_for_account(
+                    mail, protocol, imap_username, imap_password,
+                    ms365_tenant_id, ms365_client_id, ms365_client_secret,
+                )
                 
                 step = "selecting INBOX"
                 mail.select('INBOX')
@@ -6492,6 +6520,8 @@ async def web_admin_email_accounts_add(
                 mail.logout()
                 return None  # Success
             
+        except Microsoft365AuthError as e:
+            return str(e)
         except socket.timeout:
             return f"Timeout while {step} - server not responding within 15 seconds"
         except socket.gaierror as e:
@@ -6537,7 +6567,6 @@ async def web_admin_email_accounts_add(
     try:
         auto_assign = form.get('auto_assign_to_user_id')
         project_id = form.get('project_id')
-        protocol = form.get('protocol', 'imap')  # 'imap' or 'pop3'
         account = IncomingEmailAccount(
             workspace_id=user.workspace_id,
             name=form.get('name'),
@@ -6549,6 +6578,9 @@ async def web_admin_email_accounts_add(
             imap_username=imap_username,
             imap_password=imap_password,
             imap_use_ssl=imap_use_ssl,
+            ms365_tenant_id=ms365_tenant_id if is_microsoft365(protocol) else None,
+            ms365_client_id=ms365_client_id if is_microsoft365(protocol) else None,
+            ms365_client_secret=ms365_client_secret if is_microsoft365(protocol) else None,
             smtp_host=form.get('smtp_host') or None,
             smtp_port=int(form.get('smtp_port', 587)) if form.get('smtp_port') else 587,
             smtp_username=form.get('smtp_username') or None,
@@ -6605,12 +6637,30 @@ async def web_admin_email_accounts_update(
     form = await request.form()
     
     # Extract form data for testing
-    imap_host = form.get('imap_host')
-    imap_port = int(form.get('imap_port', 993))
-    imap_username = form.get('imap_username')
+    from app.core.microsoft365_mail import (
+        apply_provider_defaults, is_microsoft365, login_imap_for_account, Microsoft365AuthError,
+    )
+
+    protocol, imap_host, imap_port, imap_use_ssl, imap_username = apply_provider_defaults(
+        form.get('protocol') or account.protocol,
+        form.get('imap_host'),
+        int(form.get('imap_port') or 993),
+        form.get('imap_use_ssl') == 'on',
+        form.get('imap_username'),
+        form.get('email_address'),
+    )
     new_password = form.get('imap_password')
-    imap_password = new_password if new_password else account.imap_password
-    imap_use_ssl = form.get('imap_use_ssl') == 'on'
+    imap_password = new_password if new_password else (account.imap_password or '')
+    ms365_tenant_id = (form.get('ms365_tenant_id') or '').strip() or account.ms365_tenant_id
+    ms365_client_id = (form.get('ms365_client_id') or '').strip() or account.ms365_client_id
+    ms365_client_secret = form.get('ms365_client_secret') or account.ms365_client_secret
+    if is_microsoft365(protocol) and not (ms365_tenant_id and ms365_client_id and ms365_client_secret):
+        request.session['flash_message'] = (
+            "✗ Microsoft 365 needs the Directory (tenant) ID, Application (client) ID and client secret. "
+            "Settings not saved."
+        )
+        request.session['flash_type'] = 'error'
+        return RedirectResponse('/web/admin/email-accounts', status_code=303)
     
     # Test IMAP connection before saving
     def test_imap_connection():
@@ -6637,7 +6687,10 @@ async def web_admin_email_accounts_update(
                     step = "continuing without STARTTLS"
             
             step = f"authenticating as {imap_username}"
-            mail.login(imap_username, imap_password)
+            login_imap_for_account(
+                mail, protocol, imap_username, imap_password,
+                ms365_tenant_id, ms365_client_id, ms365_client_secret,
+            )
             
             step = "selecting INBOX"
             mail.select('INBOX')
@@ -6646,6 +6699,8 @@ async def web_admin_email_accounts_update(
             mail.logout()
             return None  # Success
             
+        except Microsoft365AuthError as e:
+            return str(e)
         except socket.timeout:
             return f"Timeout while {step} - server not responding within 15 seconds"
         except socket.gaierror as e:
@@ -6691,6 +6746,11 @@ async def web_admin_email_accounts_update(
         account.imap_host = imap_host
         account.imap_port = imap_port
         account.imap_username = imap_username
+        account.protocol = protocol
+        if is_microsoft365(protocol):
+            account.ms365_tenant_id = ms365_tenant_id
+            account.ms365_client_id = ms365_client_id
+            account.ms365_client_secret = ms365_client_secret
         
         # Only update password if provided
         if new_password:
@@ -6702,16 +6762,9 @@ async def web_admin_email_accounts_update(
         account.default_priority = form.get('default_priority', 'medium')
         account.default_category = form.get('default_category', 'support')
         
-        # SMTP settings for outgoing replies
-        account.smtp_host = form.get('smtp_host') or None
-        account.smtp_port = int(form.get('smtp_port', 587)) if form.get('smtp_port') else 587
-        smtp_username_val = form.get('smtp_username') or None
-        account.smtp_username = smtp_username_val
-        new_smtp_password = form.get('smtp_password')
-        if new_smtp_password:
-            account.smtp_password = new_smtp_password
-        account.smtp_use_tls = form.get('smtp_use_tls') == 'on'
-        
+        # (Per-account SMTP fields were removed from IncomingEmailAccount in 97346a8;
+        # assigning them here made every edit fail with "no field smtp_host".)
+
         account.updated_at = datetime.utcnow()
         
         await db.commit()
@@ -6819,7 +6872,12 @@ async def web_admin_email_accounts_test(
                     step = "continuing without STARTTLS"
             
             step = f"authenticating as {account.imap_username}"
-            mail.login(account.imap_username, account.imap_password)
+            from app.core.microsoft365_mail import login_imap_for_account, Microsoft365AuthError
+            login_imap_for_account(
+                mail, getattr(account, 'protocol', 'imap'), account.imap_username, account.imap_password,
+                getattr(account, 'ms365_tenant_id', None), getattr(account, 'ms365_client_id', None),
+                getattr(account, 'ms365_client_secret', None),
+            )
             
             step = "selecting INBOX"
             mail.select('INBOX')
@@ -6833,6 +6891,8 @@ async def web_admin_email_accounts_test(
             
             return {'success': True, 'message': f'Connection successful! Found {unread_count} unread email(s)'}
             
+        except Microsoft365AuthError as e:
+            return {'success': False, 'error': str(e)}
         except socket.timeout:
             return {'success': False, 'error': f'Timeout while {step} - server not responding'}
         except socket.gaierror as e:

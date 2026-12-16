@@ -77,6 +77,7 @@
             
             <div class="text-sm text-gray-600 space-y-1 mb-4">
                 <div><i class="fas fa-server w-5 text-gray-400"></i> {{ account.imap_host }}:{{ account.imap_port }}</div>
+                <div><i class="fas fa-envelope w-5 text-gray-400"></i> Type: {% if account.protocol == 'microsoft365' %}Microsoft 365 (OAuth2){% elif account.protocol == 'gmail' %}Gmail{% elif account.protocol == 'pop3' %}POP3{% else %}IMAP{% endif %}</div>
                 <div><i class="fas fa-flag w-5 text-gray-400"></i> Priority: {{ account.default_priority | title }}</div>
                 {% if account.last_checked_at %}
                 <div><i class="fas fa-clock w-5 text-gray-400"></i> Last check: {{ account.last_checked_at | localtime('%b %d, %H:%M') }}</div>
@@ -128,7 +129,34 @@
                         <p class="text-xs text-indigo-600 mt-1">Tickets from this email will be tagged with this project</p>
                     </div>
                     
-                    <div class="grid grid-cols-2 gap-2">
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Mail Type</label>
+                        <select name="protocol" class="js-provider w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                            <option value="imap" {% if account.protocol not in ['pop3', 'gmail', 'microsoft365'] %}selected{% endif %}>IMAP</option>
+                            <option value="pop3" {% if account.protocol == 'pop3' %}selected{% endif %}>POP3</option>
+                            <option value="microsoft365" {% if account.protocol == 'microsoft365' %}selected{% endif %}>Microsoft 365</option>
+                            <option value="gmail" {% if account.protocol == 'gmail' %}selected{% endif %}>Gmail</option>
+                        </select>
+                    </div>
+                    <div class="js-ms365 p-3 bg-sky-50 border border-sky-200 rounded-lg space-y-2 {% if account.protocol != 'microsoft365' %}hidden{% endif %}">
+                        <p class="text-xs text-sky-800">Microsoft 365 signs in with an Azure app registration (OAuth2) on outlook.office365.com:993 SSL.</p>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-600 mb-1">Directory (tenant) ID</label>
+                            <input type="text" name="ms365_tenant_id" value="{{ account.ms365_tenant_id or '' }}"
+                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-600 mb-1">Application (client) ID</label>
+                            <input type="text" name="ms365_client_id" value="{{ account.ms365_client_id or '' }}"
+                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-600 mb-1">Client secret {% if account.ms365_client_secret %}(leave blank to keep current){% endif %}</label>
+                            <input type="password" name="ms365_client_secret" placeholder="••••••••" autocomplete="new-password"
+                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-2 gap-2 js-server">
                         <div>
                             <label class="block text-xs font-medium text-gray-600 mb-1">IMAP Host</label>
                             <input type="text" name="imap_host" value="{{ account.imap_host }}" required
@@ -141,11 +169,11 @@
                         </div>
                     </div>
                     <div>
-                        <label class="block text-xs font-medium text-gray-600 mb-1">Username</label>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">{% if account.protocol == 'microsoft365' %}Mailbox (email address){% else %}Username{% endif %}</label>
                         <input type="text" name="imap_username" value="{{ account.imap_username }}" required
                                class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
                     </div>
-                    <div>
+                    <div class="js-password {% if account.protocol == 'microsoft365' %}hidden{% endif %}">
                         <label class="block text-xs font-medium text-gray-600 mb-1">Password (leave blank to keep current)</label>
                         <input type="password" name="imap_password" placeholder="••••••••"
                                class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
@@ -270,18 +298,43 @@
                 <div class="mb-3">
                     <label class="block text-xs font-medium text-gray-600 mb-1">Protocol *</label>
                     <select name="protocol" id="protocol_select" required
-                            class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
+                            class="js-provider w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
                             onchange="updatePortDefault()">
                         <option value="imap" selected>IMAP (recommended)</option>
                         <option value="pop3">POP3</option>
+                        <option value="microsoft365">Microsoft 365</option>
+                        <option value="gmail">Gmail</option>
                     </select>
                     <p class="text-xs text-gray-500 mt-1">POP3 may work if IMAP port is blocked</p>
                 </div>
                 
-                <div class="grid grid-cols-3 gap-3 mb-3">
+                <div id="ms365_fields" class="hidden mb-3 p-3 bg-sky-50 border border-sky-200 rounded-md space-y-2">
+                    <p class="text-xs text-sky-900 font-medium">Microsoft 365 uses an Azure app registration (OAuth2), not the mailbox password.</p>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Directory (tenant) ID *</label>
+                        <input type="text" name="ms365_tenant_id" id="ms365_tenant_id"
+                               class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
+                               placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Application (client) ID *</label>
+                        <input type="text" name="ms365_client_id" id="ms365_client_id"
+                               class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
+                               placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Client secret *</label>
+                        <input type="password" name="ms365_client_secret" id="ms365_client_secret" autocomplete="new-password"
+                               class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
+                               placeholder="Secret value from Certificates &amp; secrets">
+                    </div>
+                    <p class="text-xs text-sky-800">Incoming mail server: outlook.office365.com, port 993, SSL. Leave the username blank to use the email address above.</p>
+                </div>
+
+                <div class="grid grid-cols-3 gap-3 mb-3" id="server_fields">
                     <div class="col-span-2">
                         <label class="block text-xs font-medium text-gray-600 mb-1">Mail Server *</label>
-                        <input type="text" name="imap_host" required
+                        <input type="text" name="imap_host" id="host_input" required
                                class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
                                placeholder="mail.example.com">
                     </div>
@@ -293,15 +346,15 @@
                 </div>
                 
                 <div class="mb-3">
-                    <label class="block text-xs font-medium text-gray-600 mb-1">Username (Email) *</label>
-                    <input type="text" name="imap_username" required
+                    <label class="block text-xs font-medium text-gray-600 mb-1" id="username_label">Username (Email) *</label>
+                    <input type="text" name="imap_username" id="username_input" required
                            class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
                            placeholder="support@companya.com">
                 </div>
                 
-                <div class="mb-3">
+                <div class="mb-3" id="password_fields">
                     <label class="block text-xs font-medium text-gray-600 mb-1">Password (App Password for Gmail) *</label>
-                    <input type="password" name="imap_password" required
+                    <input type="password" name="imap_password" id="password_input" required
                            class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
                            placeholder="••••••••">
                 </div>
@@ -321,7 +374,8 @@
                     <strong>Quick Setup:</strong><br>
                     IMAP SSL: port 993 | IMAP non-SSL: port 143<br>
                     POP3 SSL: port 995 | POP3 non-SSL: port 110<br>
-                    Gmail: imap.gmail.com (IMAP) - Use App Password
+                    Gmail: imap.gmail.com (IMAP) - Use App Password<br>
+                    Microsoft 365: outlook.office365.com, port 993, SSL - Azure app registration (tenant ID, client ID, client secret)
                 </div>
             </div>
 
@@ -330,8 +384,36 @@
                 var protocol = document.getElementById('protocol_select').value;
                 var ssl = document.getElementById('ssl_checkbox').checked;
                 var portInput = document.getElementById('port_input');
-                
-                if (protocol === 'pop3') {
+                var hostInput = document.getElementById('host_input');
+                var msFields = document.getElementById('ms365_fields');
+                var serverFields = document.getElementById('server_fields');
+                var passwordFields = document.getElementById('password_fields');
+                var passwordInput = document.getElementById('password_input');
+                var usernameInput = document.getElementById('username_input');
+                var usernameLabel = document.getElementById('username_label');
+                var isMs = protocol === 'microsoft365';
+
+                msFields.classList.toggle('hidden', !isMs);
+                ['ms365_tenant_id', 'ms365_client_id', 'ms365_client_secret'].forEach(function (id) {
+                    document.getElementById(id).required = isMs;
+                });
+                // Microsoft 365 always uses outlook.office365.com:993 SSL, so hide the server fields
+                serverFields.classList.toggle('hidden', isMs);
+                hostInput.required = !isMs;
+                passwordFields.classList.toggle('hidden', isMs);
+                passwordInput.required = !isMs;
+                usernameInput.required = !isMs;
+                usernameLabel.textContent = isMs ? 'Mailbox (email address)' : 'Username (Email) *';
+
+                if (isMs) {
+                    hostInput.value = 'outlook.office365.com';
+                    portInput.value = 993;
+                    document.getElementById('ssl_checkbox').checked = true;
+                } else if (protocol === 'gmail') {
+                    hostInput.value = 'imap.gmail.com';
+                    portInput.value = 993;
+                    document.getElementById('ssl_checkbox').checked = true;
+                } else if (protocol === 'pop3') {
                     portInput.value = ssl ? 995 : 110;
                 } else {
                     portInput.value = ssl ? 993 : 143;
@@ -393,6 +475,28 @@
 
 {% block scripts %}
 <script>
+document.addEventListener('change', function (event) {
+    var select = event.target;
+    if (!select.classList || !select.classList.contains('js-provider') || select.id === 'protocol_select') return;
+    var form = select.closest('form');
+    var protocol = select.value;
+    var isMs = protocol === 'microsoft365';
+    form.querySelectorAll('.js-ms365').forEach(function (el) { el.classList.toggle('hidden', !isMs); });
+    form.querySelectorAll('.js-password').forEach(function (el) { el.classList.toggle('hidden', isMs); });
+    var host = form.querySelector('[name="imap_host"]');
+    var port = form.querySelector('[name="imap_port"]');
+    var ssl = form.querySelector('[name="imap_use_ssl"]');
+    if (isMs) {
+        host.value = 'outlook.office365.com';
+        port.value = 993;
+        if (ssl) ssl.checked = true;
+    } else if (protocol === 'gmail') {
+        host.value = 'imap.gmail.com';
+        port.value = 993;
+        if (ssl) ssl.checked = true;
+    }
+});
+
 function editAccount(accountId) {
     const form = document.getElementById('editForm_' + accountId);
     if (form.classList.contains('hidden')) {
