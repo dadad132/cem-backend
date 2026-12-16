@@ -118,12 +118,38 @@ def test_login_imap_for_account_picks_oauth_only_for_microsoft365(monkeypatch):
     m = FakeIMAP()
     ms.login_imap_for_account(m, "imap", "u", "p")
     ms.login_imap_for_account(m, "gmail", "g", "app-pass")
+    # Microsoft 365 with only email + password signs in with the password
+    ms.login_imap_for_account(m, "microsoft365", "box@contoso.com", "pw")
+    # Partly filled Azure fields still mean password sign-in
+    ms.login_imap_for_account(m, "microsoft365", "box@contoso.com", "pw", "t", "c", None)
+    # All three Azure fields: OAuth
     ms.login_imap_for_account(m, "microsoft365", "box@contoso.com", "", "t", "c", "s")
     assert m.calls == [
         ("login", "u", "p"),
         ("login", "g", "app-pass"),
+        ("login", "box@contoso.com", "pw"),
+        ("login", "box@contoso.com", "pw"),
         ("authenticate", "XOAUTH2", b"user=box@contoso.com\x01auth=Bearer tok\x01\x01"),
     ]
+
+
+class RefusingIMAP:
+    def login(self, user, password):
+        import imaplib
+        raise imaplib.IMAP4.error(b"LOGIN failed.")
+
+
+def test_microsoft365_password_refusal_explains_basic_auth_and_azure_fallback():
+    with pytest.raises(ms.Microsoft365AuthError) as err:
+        ms.login_imap_for_account(RefusingIMAP(), "microsoft365", "box@contoso.com", "pw")
+    assert "password sign-in" in str(err.value)
+    assert "Azure app sign-in" in str(err.value)
+
+
+def test_other_providers_keep_their_original_login_error():
+    import imaplib
+    with pytest.raises(imaplib.IMAP4.error):
+        ms.login_imap_for_account(RefusingIMAP(), "imap", "u", "p")
 
 
 def test_email_accounts_template_offers_four_mail_types():
@@ -205,7 +231,7 @@ async def test_add_microsoft365_account_saves_oauth_settings(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_add_microsoft365_without_app_details_is_rejected(tmp_path):
+async def test_add_microsoft365_without_password_or_app_details_is_rejected(tmp_path):
     from app.web.routes import web_admin_email_accounts_add
 
     db, admin, project = await _seed(tmp_path)
@@ -219,8 +245,13 @@ async def test_add_microsoft365_without_app_details_is_rejected(tmp_path):
     })
     await web_admin_email_accounts_add(req, db)
     assert req.session.get("flash_type") == "error"
+    assert "password" in req.session.get("flash_message")
     assert (await db.execute(select(IncomingEmailAccount))).scalars().all() == []
     await db.close()
+
+
+async def _unused():
+    pass
 
 
 @pytest.mark.asyncio
@@ -338,3 +369,129 @@ async def test_startup_adds_microsoft365_columns_to_existing_table(tmp_path, mon
     cols = {row[1] for row in conn.execute("PRAGMA table_info(incoming_email_account)")}
     conn.close()
     assert {"ms365_tenant_id", "ms365_client_id", "ms365_client_secret"} <= cols
+
+
+@pytest.mark.asyncio
+async def test_add_microsoft365_with_email_and_password_uses_password_login(tmp_path, monkeypatch):
+    import imaplib
+    from app.web.routes import web_admin_email_accounts_add
+
+    db, admin, project = await _seed(tmp_path)
+    calls = []
+
+    class FakeConn:
+        def __init__(self, host, port, *a, **k):
+            calls.append(("connect", host, port))
+
+        def login(self, u, p):
+            calls.append(("login", u, p))
+
+        def authenticate(self, *a):
+            calls.append(("authenticate",))
+
+        def select(self, folder):
+            return "OK", [b"1"]
+
+        def close(self):
+            pass
+
+        def logout(self):
+            pass
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeConn)
+    req = _request(admin.id, {
+        "name": "M365",
+        "email_address": "support@contoso.com",
+        "project_id": str(project.id),
+        "protocol": "microsoft365",
+        "imap_password": "mailbox-pass",
+    })
+    await web_admin_email_accounts_add(req, db)
+    assert req.session.get("flash_type") == "success", req.session.get("flash_message")
+    acct = (await db.execute(select(IncomingEmailAccount))).scalars().one()
+    assert acct.protocol == "microsoft365"
+    assert acct.imap_host == "outlook.office365.com" and acct.imap_port == 993 and acct.imap_use_ssl
+    assert acct.imap_username == "support@contoso.com"
+    assert acct.imap_password == "mailbox-pass"
+    assert acct.ms365_tenant_id is None and acct.ms365_client_secret is None
+    assert ("connect", "outlook.office365.com", 993) in calls
+    assert ("login", "support@contoso.com", "mailbox-pass") in calls
+    assert ("authenticate",) not in calls
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_add_microsoft365_password_refused_shows_clear_message(tmp_path, monkeypatch):
+    import imaplib
+    from app.web.routes import web_admin_email_accounts_add
+
+    db, admin, project = await _seed(tmp_path)
+
+    class RefusingConn:
+        def __init__(self, *a, **k):
+            pass
+
+        def login(self, u, p):
+            raise imaplib.IMAP4.error("LOGIN failed.")
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", RefusingConn)
+    req = _request(admin.id, {
+        "name": "M365",
+        "email_address": "support@contoso.com",
+        "project_id": str(project.id),
+        "protocol": "microsoft365",
+        "imap_password": "wrong",
+    })
+    await web_admin_email_accounts_add(req, db)
+    assert req.session.get("flash_type") == "error"
+    assert "Azure app sign-in" in req.session.get("flash_message")
+    assert (await db.execute(select(IncomingEmailAccount))).scalars().all() == []
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_background_fetch_uses_password_for_microsoft365_without_azure(tmp_path, monkeypatch):
+    import imaplib
+    from app.core import email_to_ticket_v2
+
+    db, admin, project = await _seed(tmp_path)
+    acct = IncomingEmailAccount(
+        workspace_id=admin.workspace_id, name="M365", email_address="support@contoso.com",
+        project_id=project.id, protocol="microsoft365", imap_host="outlook.office365.com", imap_port=993,
+        imap_username="support@contoso.com", imap_password="mailbox-pass", imap_use_ssl=True,
+    )
+    db.add(acct)
+    await db.commit()
+    await db.refresh(acct)
+    calls = []
+
+    class FakeConn:
+        def __init__(self, host, port, *a, **k):
+            calls.append(("connect", host, port))
+
+        def login(self, u, p):
+            calls.append(("login", u, p))
+
+        def authenticate(self, *a):
+            calls.append(("authenticate",))
+
+        def select(self, folder, *a):
+            return "OK", [b"0"]
+
+        def status(self, *a):
+            return "OK", [b'"INBOX" (UIDVALIDITY 1)']
+
+        def uid(self, *a):
+            return "OK", [b""]
+
+        def close(self):
+            pass
+
+        def logout(self):
+            pass
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeConn)
+    await email_to_ticket_v2.process_email_account(db, acct)
+    assert ("login", "support@contoso.com", "mailbox-pass") in calls, calls
+    assert ("authenticate",) not in calls
+    await db.close()

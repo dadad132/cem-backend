@@ -6446,10 +6446,12 @@ async def web_admin_email_accounts_add(
     ms365_tenant_id = (form.get('ms365_tenant_id') or '').strip() or None
     ms365_client_id = (form.get('ms365_client_id') or '').strip() or None
     ms365_client_secret = form.get('ms365_client_secret') or None
-    if is_microsoft365(protocol) and not (ms365_tenant_id and ms365_client_id and ms365_client_secret):
-        request.session['flash_message'] = (
-            "✗ Microsoft 365 needs the Directory (tenant) ID, Application (client) ID and client secret."
-        )
+    # Microsoft 365 signs in with the mailbox password unless all three optional Azure fields are filled
+    from app.core.microsoft365_mail import uses_azure_app_signin
+    if is_microsoft365(protocol) and not imap_password and not uses_azure_app_signin(
+        protocol, ms365_tenant_id, ms365_client_id, ms365_client_secret
+    ):
+        request.session['flash_message'] = "✗ Microsoft 365 needs the mailbox password (or all three optional Azure app fields)."
         request.session['flash_type'] = 'error'
         return RedirectResponse('/web/admin/email-accounts', status_code=303)
     if not imap_host or not imap_username:
@@ -6654,9 +6656,14 @@ async def web_admin_email_accounts_update(
     ms365_tenant_id = (form.get('ms365_tenant_id') or '').strip() or account.ms365_tenant_id
     ms365_client_id = (form.get('ms365_client_id') or '').strip() or account.ms365_client_id
     ms365_client_secret = form.get('ms365_client_secret') or account.ms365_client_secret
-    if is_microsoft365(protocol) and not (ms365_tenant_id and ms365_client_id and ms365_client_secret):
+    if form.get('ms365_clear_azure') == 'on':
+        ms365_tenant_id = ms365_client_id = ms365_client_secret = None
+    from app.core.microsoft365_mail import uses_azure_app_signin
+    if is_microsoft365(protocol) and not imap_password and not uses_azure_app_signin(
+        protocol, ms365_tenant_id, ms365_client_id, ms365_client_secret
+    ):
         request.session['flash_message'] = (
-            "✗ Microsoft 365 needs the Directory (tenant) ID, Application (client) ID and client secret. "
+            "✗ Microsoft 365 needs the mailbox password (or all three optional Azure app fields). "
             "Settings not saved."
         )
         request.session['flash_type'] = 'error'
@@ -6751,6 +6758,10 @@ async def web_admin_email_accounts_update(
             account.ms365_tenant_id = ms365_tenant_id
             account.ms365_client_id = ms365_client_id
             account.ms365_client_secret = ms365_client_secret
+        else:
+            account.ms365_tenant_id = None
+            account.ms365_client_id = None
+            account.ms365_client_secret = None
         
         # Only update password if provided
         if new_password:

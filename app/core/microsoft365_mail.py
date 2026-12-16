@@ -1,8 +1,11 @@
 """Microsoft 365 mail access for incoming email accounts.
 
-Microsoft 365 no longer accepts a normal username/password login over IMAP
-(basic authentication is turned off), so a Microsoft 365 account signs in
-with OAuth2 instead:
+A Microsoft 365 account signs in like the IMAP/POP accounts: with the
+mailbox email address and password over IMAP on outlook.office365.com:993.
+
+Only if the optional Azure app details (tenant ID, client ID and client
+secret) are all filled in, it signs in with OAuth2 instead, for mailboxes
+where Microsoft has turned password sign-in off:
 
 1. The app asks the Microsoft identity platform for an access token using
    the client credentials flow (tenant ID, client ID, client secret from an
@@ -142,14 +145,48 @@ def imap_oauth_login(mail, username: str, tenant_id: str, client_id: str, client
         ) from None
 
 
+PASSWORD_SIGNIN_BLOCKED_MESSAGE = (
+    "Microsoft 365 refused the email address and password. Microsoft may have password "
+    "sign-in (basic authentication) turned off for this mailbox, or IMAP may be disabled. "
+    "Check the email address and password, and that IMAP is enabled for the mailbox. "
+    "If password sign-in is blocked, use the optional Advanced: Azure app sign-in "
+    "fields instead."
+)
+
+
+def uses_azure_app_signin(protocol: Optional[str], tenant_id: Optional[str], client_id: Optional[str],
+                         client_secret: Optional[str]) -> bool:
+    """OAuth is used only for Microsoft 365 when all three Azure fields are filled in."""
+    return is_microsoft365(protocol) and bool(
+        (tenant_id or "").strip() and (client_id or "").strip() and (client_secret or "")
+    )
+
+
+def looks_like_password_signin_refused(error: BaseException) -> bool:
+    text = str(error).lower()
+    return any(marker in text for marker in (
+        "authenticate failed", "login failed", "authenticationfailed",
+        "basic authentication is disabled", "logondenied", "invalid credentials",
+    ))
+
+
 def login_imap_for_account(mail, account_or_protocol, username: str, password: str,
                            tenant_id: Optional[str] = None, client_id: Optional[str] = None,
                            client_secret: Optional[str] = None) -> None:
-    """Log in to IMAP the way this account's protocol needs."""
-    if is_microsoft365(account_or_protocol):
+    """Log in to IMAP the way this account's settings need.
+
+    Microsoft 365 uses the mailbox password, unless tenant ID, client ID and
+    client secret are all set, in which case it uses OAuth2 (XOAUTH2).
+    """
+    if uses_azure_app_signin(account_or_protocol, tenant_id, client_id, client_secret):
         imap_oauth_login(mail, username, tenant_id or "", client_id or "", client_secret or "")
-    else:
+        return
+    try:
         mail.login(username, password)
+    except Exception as e:
+        if is_microsoft365(account_or_protocol) and looks_like_password_signin_refused(e):
+            raise Microsoft365AuthError(f"{PASSWORD_SIGNIN_BLOCKED_MESSAGE} (Microsoft said: {e})") from None
+        raise
 
 
 GMAIL_IMAP_HOST = "imap.gmail.com"
