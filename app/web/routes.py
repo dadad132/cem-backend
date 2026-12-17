@@ -5968,12 +5968,31 @@ async def web_admin_email_diagnose(request: Request, db: AsyncSession = Depends(
         acct_user = account.imap_username
         acct_pass = account.imap_password
         acct_protocol = getattr(account, 'protocol', 'imap')
-        acct_ms_tenant = getattr(account, 'ms365_tenant_id', None)
-        acct_ms_client = getattr(account, 'ms365_client_id', None)
-        acct_ms_secret = getattr(account, 'ms365_client_secret', None)
-        
+        from app.core.microsoft365_mail import (
+            auth_mode as _ms_mode, RECONNECT_MESSAGE as _MS_RECONNECT,
+            imap_login_args as _ms_args, encrypt_refresh_token as _ms_enc,
+        )
+        if _ms_mode(account) == "reconnect":
+            results.append({
+                'type': 'IncomingEmailAccount',
+                'name': account.name,
+                'email': account.email_address,
+                'host': account.imap_host,
+                'port': account.imap_port,
+                'username': account.imap_username,
+                'use_ssl': account.imap_use_ssl,
+                'is_active': account.is_active,
+                'protocol': acct_protocol,
+                'status': 'error',
+                'error': _MS_RECONNECT,
+                'needs_reconnect': True,
+            })
+            continue
+        _ms_state = {}
+        _ms_login = _ms_args(account)
+
         def test_account(h=acct_host, p=acct_port, ssl_on=acct_ssl, u=acct_user, pw=acct_pass, proto=acct_protocol,
-                         acct_ms_tenant=acct_ms_tenant, acct_ms_client=acct_ms_client, acct_ms_secret=acct_ms_secret):
+                         ms_login=_ms_login, ms_state=_ms_state):
             step = "initializing"
             try:
                 _socket.setdefaulttimeout(15)
@@ -6003,7 +6022,7 @@ async def web_admin_email_diagnose(request: Request, db: AsyncSession = Depends(
                     
                     step = f"authenticating as {u}"
                     from app.core.microsoft365_mail import login_imap_for_account
-                    login_imap_for_account(m, proto, u, pw, acct_ms_tenant, acct_ms_client, acct_ms_secret)
+                    login_imap_for_account(m, proto, u, pw, token_state=ms_state, **ms_login)
                     m.select('INBOX')
                     
                     from datetime import datetime as dt3, timedelta as td3
@@ -6032,7 +6051,10 @@ async def web_admin_email_diagnose(request: Request, db: AsyncSession = Depends(
                         'protocol': 'imap'
                     }
             except Exception as e:
+                from app.core.microsoft365_mail import Microsoft365ReconnectRequired
                 _socket.setdefaulttimeout(None)
+                if isinstance(e, Microsoft365ReconnectRequired):
+                    return {'status': 'error', 'error': str(e), 'needs_reconnect': True}
                 return {'status': 'error', 'error': f"Failed at {step}: {str(e)}"}
         
         import asyncio as _asyncio2
@@ -6040,7 +6062,17 @@ async def web_admin_email_diagnose(request: Request, db: AsyncSession = Depends(
             result = await _asyncio2.wait_for(_asyncio2.to_thread(test_account), timeout=30.0)
         except _asyncio2.TimeoutError:
             result = {'status': 'error', 'error': 'Connection timed out after 30 seconds'}
-        
+
+        if result.get('needs_reconnect'):
+            account.ms365_needs_reconnect = True
+            db.add(account)
+            await db.commit()
+        elif _ms_state.get('refresh_token'):
+            account.ms365_refresh_token = _ms_enc(_ms_state['refresh_token'])
+            account.ms365_needs_reconnect = False
+            db.add(account)
+            await db.commit()
+
         results.append({
             'type': 'IncomingEmailAccount',
             'name': account.name,
@@ -6362,6 +6394,91 @@ async def web_admin_preview_inbox(request: Request, db: AsyncSession = Depends(g
         })
 
 
+async def _begin_microsoft_sign_in(request, user, db, *, account, name, email_address, project_id,
+                                   imap_username, auto_assign_to_user_id, default_priority,
+                                   default_category, is_active, oauth_client_id,
+                                   oauth_client_secret, oauth_tenant_id, update_profile):
+    """Stash this mailbox and redirect the admin to Microsoft.
+
+    The client secret is encrypted in the database for the few minutes of
+    consent. The session cookie only keeps the opaque state value.
+    """
+    from app.core.microsoft365_mail import Microsoft365AuthError, resolve_delegated_app, start_oauth
+
+    if account is not None and not update_profile:
+        name = name or account.name
+        email_address = email_address or account.email_address
+        project_id = project_id or (str(account.project_id) if account.project_id else "")
+        imap_username = imap_username or account.imap_username
+    name = (name or "").strip()
+    email_address = (email_address or "").strip()
+    imap_username = (imap_username or email_address).strip()
+    if not name or not email_address or not project_id:
+        request.session['flash_message'] = (
+            "✗ Account name, email address and project are required before signing in with Microsoft."
+        )
+        request.session['flash_type'] = 'error'
+        return RedirectResponse('/web/admin/email-accounts', status_code=303)
+
+    form_id = (oauth_client_id or "").strip()
+    form_secret = (oauth_client_secret or "").strip()
+    stored_id = (getattr(account, "ms365_oauth_client_id", None) or "").strip() if account else ""
+    stored_secret = (getattr(account, "ms365_oauth_client_secret", None) or "") if account else ""
+    if form_id or form_secret:
+        override_id = form_id or stored_id
+        override_secret = form_secret or stored_secret
+        if not (override_id and override_secret):
+            request.session['flash_message'] = (
+                "✗ This company's own Azure app needs both an Application (client) ID and a client secret."
+            )
+            request.session['flash_type'] = 'error'
+            return RedirectResponse('/web/admin/email-accounts', status_code=303)
+        used_override = True
+    elif stored_id and stored_secret:
+        override_id, override_secret = stored_id, stored_secret
+        used_override = True
+    else:
+        override_id, override_secret = "", ""
+        used_override = False
+
+    tenant_hint = (oauth_tenant_id or "").strip()
+    if not tenant_hint and used_override and account is not None:
+        tenant_hint = (getattr(account, "ms365_oauth_tenant_id", None) or "").strip()
+
+    try:
+        client_id, client_secret, tenant = resolve_delegated_app(
+            client_id=override_id if used_override else None,
+            client_secret=override_secret if used_override else None,
+            tenant=tenant_hint or None,
+        )
+    except Microsoft365AuthError as e:
+        request.session['flash_message'] = f"✗ {e}"
+        request.session['flash_type'] = 'error'
+        return RedirectResponse('/web/admin/email-accounts', status_code=303)
+
+    pending = {
+        "user_id": user.id,
+        "workspace_id": user.workspace_id,
+        "account_id": account.id if account else None,
+        "update_profile": bool(update_profile),
+        "name": name,
+        "email_address": email_address,
+        "project_id": str(project_id),
+        "imap_username": imap_username,
+        "auto_assign_to_user_id": str(auto_assign_to_user_id) if auto_assign_to_user_id else "",
+        "default_priority": default_priority or "medium",
+        "default_category": default_category or "support",
+        "is_active": True if is_active is None else bool(is_active),
+        "used_override": used_override,
+    }
+    url, state = await start_oauth(
+        db, pending, client_id=client_id, client_secret=client_secret, tenant=tenant,
+        login_hint=imap_username,
+    )
+    request.session["ms365_oauth_state"] = state
+    return RedirectResponse(url, status_code=302)
+
+
 # --------------------------
 # Email Accounts Management (Admin Only)
 # --------------------------
@@ -6399,12 +6516,16 @@ async def web_admin_email_accounts(request: Request, db: AsyncSession = Depends(
     import logging
     logging.info(f"Email accounts page: Found {len(projects)} projects for workspace {user.workspace_id}")
     
+    from app.core.microsoft365_mail import auth_mode, oauth_redirect_uri, server_app_configured
     return templates.TemplateResponse('admin/email_accounts.html', {
         'request': request,
         'user': user,
         'accounts': accounts,
         'users': users,
-        'projects': projects
+        'projects': projects,
+        'ms365_status': {a.id: auth_mode(a) for a in accounts},
+        'ms365_app_ready': server_app_configured(),
+        'ms365_redirect_uri': oauth_redirect_uri(),
     })
 
 
@@ -6446,14 +6567,28 @@ async def web_admin_email_accounts_add(
     ms365_tenant_id = (form.get('ms365_tenant_id') or '').strip() or None
     ms365_client_id = (form.get('ms365_client_id') or '').strip() or None
     ms365_client_secret = form.get('ms365_client_secret') or None
-    # Microsoft 365 signs in with the mailbox password unless all three optional Azure fields are filled
+    # Microsoft 365 no longer signs in with a password. All three Azure fields
+    # mean app-only (shared mailbox). Otherwise start the browser sign-in.
     from app.core.microsoft365_mail import uses_azure_app_signin
-    if is_microsoft365(protocol) and not imap_password and not uses_azure_app_signin(
+    if is_microsoft365(protocol) and not uses_azure_app_signin(
         protocol, ms365_tenant_id, ms365_client_id, ms365_client_secret
     ):
-        request.session['flash_message'] = "✗ Microsoft 365 needs the mailbox password (or all three optional Azure app fields)."
-        request.session['flash_type'] = 'error'
-        return RedirectResponse('/web/admin/email-accounts', status_code=303)
+        return await _begin_microsoft_sign_in(
+            request, user, db,
+            account=None,
+            name=form.get('name'),
+            email_address=form.get('email_address'),
+            project_id=form.get('project_id'),
+            imap_username=imap_username,
+            auto_assign_to_user_id=form.get('auto_assign_to_user_id'),
+            default_priority=form.get('default_priority') or 'medium',
+            default_category=form.get('default_category') or 'support',
+            is_active=True,
+            oauth_client_id=form.get('ms365_oauth_client_id'),
+            oauth_client_secret=form.get('ms365_oauth_client_secret'),
+            oauth_tenant_id=form.get('ms365_oauth_tenant_id'),
+            update_profile=True,
+        )
     if not imap_host or not imap_username:
         request.session['flash_message'] = "✗ Mail server and username are required."
         request.session['flash_type'] = 'error'
@@ -6658,20 +6793,23 @@ async def web_admin_email_accounts_update(
     ms365_client_secret = form.get('ms365_client_secret') or account.ms365_client_secret
     if form.get('ms365_clear_azure') == 'on':
         ms365_tenant_id = ms365_client_id = ms365_client_secret = None
-    from app.core.microsoft365_mail import uses_azure_app_signin
-    if is_microsoft365(protocol) and not imap_password and not uses_azure_app_signin(
+    from app.core.microsoft365_mail import (
+        uses_azure_app_signin, auth_mode, imap_login_args, encrypt_refresh_token,
+    )
+    app_only = is_microsoft365(protocol) and uses_azure_app_signin(
         protocol, ms365_tenant_id, ms365_client_id, ms365_client_secret
-    ):
-        request.session['flash_message'] = (
-            "✗ Microsoft 365 needs the mailbox password (or all three optional Azure app fields). "
-            "Settings not saved."
-        )
-        request.session['flash_type'] = 'error'
-        return RedirectResponse('/web/admin/email-accounts', status_code=303)
+    )
+    # A mailbox that is not app-only and has no live delegated grant is saved
+    # without a connection test. The password is not tried.
+    skip_connection_test = is_microsoft365(protocol) and not app_only and auth_mode(account) != "delegated"
+    token_state = {}
+    login_args = imap_login_args(account)
     
     # Test IMAP connection before saving
     def test_imap_connection():
         """Test IMAP connection (runs in thread pool)"""
+        if skip_connection_test:
+            return None
         import socket
         import ssl
         mail = None
@@ -6694,10 +6832,18 @@ async def web_admin_email_accounts_update(
                     step = "continuing without STARTTLS"
             
             step = f"authenticating as {imap_username}"
-            login_imap_for_account(
-                mail, protocol, imap_username, imap_password,
-                ms365_tenant_id, ms365_client_id, ms365_client_secret,
-            )
+            if app_only:
+                login_imap_for_account(
+                    mail, protocol, imap_username, imap_password,
+                    ms365_tenant_id, ms365_client_id, ms365_client_secret,
+                )
+            elif is_microsoft365(protocol):
+                login_imap_for_account(
+                    mail, protocol, imap_username, imap_password,
+                    token_state=token_state, **login_args,
+                )
+            else:
+                login_imap_for_account(mail, protocol, imap_username, imap_password)
             
             step = "selecting INBOX"
             mail.select('INBOX')
@@ -6755,16 +6901,36 @@ async def web_admin_email_accounts_update(
         account.imap_username = imap_username
         account.protocol = protocol
         if is_microsoft365(protocol):
-            account.ms365_tenant_id = ms365_tenant_id
-            account.ms365_client_id = ms365_client_id
-            account.ms365_client_secret = ms365_client_secret
+            if app_only:
+                account.ms365_tenant_id = ms365_tenant_id
+                account.ms365_client_id = ms365_client_id
+                account.ms365_client_secret = ms365_client_secret
+                account.ms365_refresh_token = None
+                account.ms365_needs_reconnect = False
+                account.ms365_oauth_client_id = None
+                account.ms365_oauth_client_secret = None
+                account.ms365_oauth_tenant_id = None
+            else:
+                account.ms365_tenant_id = ms365_tenant_id
+                account.ms365_client_id = ms365_client_id
+                account.ms365_client_secret = ms365_client_secret
+                if token_state.get('refresh_token'):
+                    account.ms365_refresh_token = encrypt_refresh_token(token_state['refresh_token'])
+            if not account.imap_password:
+                account.imap_password = ''
         else:
             account.ms365_tenant_id = None
             account.ms365_client_id = None
             account.ms365_client_secret = None
+            account.ms365_refresh_token = None
+            account.ms365_needs_reconnect = False
+            account.ms365_oauth_client_id = None
+            account.ms365_oauth_client_secret = None
+            account.ms365_oauth_tenant_id = None
         
-        # Only update password if provided
-        if new_password:
+        # Microsoft 365 ignores a typed password. Other protocols keep the old
+        # password when the field is left blank.
+        if new_password and not is_microsoft365(protocol):
             account.imap_password = new_password
         
         account.imap_use_ssl = imap_use_ssl
@@ -6780,7 +6946,12 @@ async def web_admin_email_accounts_update(
         
         await db.commit()
         
-        request.session['flash_message'] = f"✓ Email account '{account.name}' updated successfully! Connection verified."
+        if skip_connection_test:
+            request.session['flash_message'] = (
+                f"✓ Email account '{account.name}' saved. Reconnect with Microsoft before mail can be collected."
+            )
+        else:
+            request.session['flash_message'] = f"✓ Email account '{account.name}' updated successfully! Connection verified."
         request.session['flash_type'] = 'success'
         
     except Exception as e:
@@ -6861,7 +7032,16 @@ async def web_admin_email_accounts_test(
     
     if not account:
         return JSONResponse({'success': False, 'error': 'Account not found'})
-    
+
+    from app.core.microsoft365_mail import (
+        auth_mode, RECONNECT_MESSAGE, imap_login_args, encrypt_refresh_token,
+        Microsoft365ReconnectRequired,
+    )
+    if auth_mode(account) == 'reconnect':
+        return JSONResponse({'success': False, 'error': RECONNECT_MESSAGE, 'needs_reconnect': True})
+    token_state = {}
+    login_args = imap_login_args(account)
+
     def do_test():
         step = "initializing"
         try:
@@ -6886,8 +7066,7 @@ async def web_admin_email_accounts_test(
             from app.core.microsoft365_mail import login_imap_for_account, Microsoft365AuthError
             login_imap_for_account(
                 mail, getattr(account, 'protocol', 'imap'), account.imap_username, account.imap_password,
-                getattr(account, 'ms365_tenant_id', None), getattr(account, 'ms365_client_id', None),
-                getattr(account, 'ms365_client_secret', None),
+                token_state=token_state, **login_args,
             )
             
             step = "selecting INBOX"
@@ -6903,7 +7082,11 @@ async def web_admin_email_accounts_test(
             return {'success': True, 'message': f'Connection successful! Found {unread_count} unread email(s)'}
             
         except Microsoft365AuthError as e:
-            return {'success': False, 'error': str(e)}
+            return {
+                'success': False,
+                'error': str(e),
+                'needs_reconnect': isinstance(e, Microsoft365ReconnectRequired),
+            }
         except socket.timeout:
             return {'success': False, 'error': f'Timeout while {step} - server not responding'}
         except socket.gaierror as e:
@@ -6931,9 +7114,257 @@ async def web_admin_email_accounts_test(
             asyncio.to_thread(do_test),
             timeout=30.0
         )
+        if result.get('needs_reconnect'):
+            account.ms365_needs_reconnect = True
+            db.add(account)
+            await db.commit()
+        elif token_state.get('refresh_token'):
+            account.ms365_refresh_token = encrypt_refresh_token(token_state['refresh_token'])
+            account.ms365_needs_reconnect = False
+            db.add(account)
+            await db.commit()
         return JSONResponse(result)
     except asyncio.TimeoutError:
         return JSONResponse({'success': False, 'error': 'Connection test timed out after 30 seconds'})
+
+
+@router.post('/admin/email-accounts/microsoft/start')
+async def web_admin_email_accounts_microsoft_start(
+    request: Request,
+    db: AsyncSession = Depends(get_session),
+):
+    """Start Sign in with Microsoft for a new mailbox or an existing one."""
+    user_id = request.session.get('user_id')
+    if not user_id:
+        return RedirectResponse('/web/login', status_code=303)
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not user or not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    from app.models.incoming_email_account import IncomingEmailAccount
+    from app.core.microsoft365_mail import apply_provider_defaults
+
+    form = await request.form()
+    account = None
+    raw_id = (form.get('account_id') or '').strip()
+    if raw_id:
+        if not raw_id.isdigit():
+            raise HTTPException(status_code=404, detail="Account not found")
+        account = (await db.execute(
+            select(IncomingEmailAccount).where(
+                IncomingEmailAccount.id == int(raw_id),
+                IncomingEmailAccount.workspace_id == user.workspace_id,
+            )
+        )).scalar_one_or_none()
+        if not account:
+            raise HTTPException(status_code=404, detail="Account not found")
+
+    email_address = form.get('email_address') or (account.email_address if account else None)
+    _protocol, _host, _port, _ssl, imap_username = apply_provider_defaults(
+        'microsoft365', None, None, True,
+        form.get('imap_username') or (account.imap_username if account else None),
+        email_address,
+    )
+    update_profile = bool((form.get('name') or '').strip())
+    # The add form does not come through here. An edit form sends the name and
+    # the Active checkbox; a Reconnect button sends only the account id.
+    is_active = (form.get('is_active') == 'on') if update_profile else None
+    return await _begin_microsoft_sign_in(
+        request, user, db,
+        account=account,
+        name=form.get('name'),
+        email_address=email_address,
+        project_id=form.get('project_id') or (account.project_id if account else None),
+        imap_username=imap_username,
+        auto_assign_to_user_id=form.get('auto_assign_to_user_id') or (
+            account.auto_assign_to_user_id if account else None
+        ),
+        default_priority=form.get('default_priority') or (account.default_priority if account else 'medium'),
+        default_category=form.get('default_category') or (account.default_category if account else 'support'),
+        is_active=is_active if is_active is not None else (account.is_active if account else True),
+        oauth_client_id=form.get('ms365_oauth_client_id'),
+        oauth_client_secret=form.get('ms365_oauth_client_secret'),
+        oauth_tenant_id=form.get('ms365_oauth_tenant_id'),
+        update_profile=update_profile,
+    )
+
+
+@router.get('/admin/email-accounts/microsoft/callback')
+async def web_admin_email_accounts_microsoft_callback(
+    request: Request,
+    db: AsyncSession = Depends(get_session),
+):
+    """Microsoft redirects here after the admin consents."""
+    user_id = request.session.get('user_id')
+    if not user_id:
+        return RedirectResponse('/web/login', status_code=303)
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not user or not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    from app.models.incoming_email_account import IncomingEmailAccount
+    from app.core.microsoft365_mail import (
+        Microsoft365AuthError, MS365_IMAP_HOST, MS365_IMAP_PORT, MS365_PROTOCOL,
+        encrypt_refresh_token, exchange_authorization_code, imap_xoauth2_login,
+        mailbox_matches, oauth_redirect_uri, take_pending,
+    )
+
+    def _fail(message: str):
+        request.session['flash_message'] = f"✗ {message}"
+        request.session['flash_type'] = 'error'
+        return RedirectResponse('/web/admin/email-accounts', status_code=303)
+
+    oauth_error = request.query_params.get('error')
+    if oauth_error:
+        detail = request.query_params.get('error_description') or oauth_error
+        return _fail(f"Microsoft sign-in was not completed ({detail[:300]}).")
+
+    state = request.query_params.get('state') or ''
+    if not state or state != request.session.get('ms365_oauth_state'):
+        return _fail("Microsoft sign-in could not be confirmed. Please try Sign in with Microsoft again.")
+    pending = await take_pending(db, state)
+    request.session.pop('ms365_oauth_state', None)
+    if not pending or pending.get('user_id') != user.id or pending.get('workspace_id') != user.workspace_id:
+        return _fail("Microsoft sign-in expired. Please try Sign in with Microsoft again.")
+    code = request.query_params.get('code') or ''
+    if not code:
+        return _fail("Microsoft did not return an authorization code.")
+
+    try:
+        tokens = exchange_authorization_code(
+            tenant=pending.get('tenant') or 'organizations',
+            client_id=pending['client_id'],
+            client_secret=pending['client_secret'],
+            code=code,
+            redirect_uri=oauth_redirect_uri(),
+            code_verifier=pending['verifier'],
+        )
+    except Microsoft365AuthError as e:
+        return _fail(str(e))
+
+    mailbox = (pending.get('imap_username') or pending.get('email_address') or '').strip()
+    matched = mailbox_matches(mailbox, tokens)
+
+    def _probe_imap():
+        import imaplib
+        import socket
+        socket.setdefaulttimeout(15)
+        mail = None
+        try:
+            mail = imaplib.IMAP4_SSL(MS365_IMAP_HOST, MS365_IMAP_PORT)
+            imap_xoauth2_login(mail, mailbox, tokens['access_token'], delegated=True)
+            mail.select('INBOX')
+            mail.logout()
+            return None
+        except Exception as e:
+            return str(e)
+        finally:
+            socket.setdefaulttimeout(None)
+            if mail is not None:
+                try:
+                    mail.logout()
+                except Exception:
+                    pass
+
+    try:
+        test_error = await asyncio.wait_for(asyncio.to_thread(_probe_imap), timeout=30.0)
+    except asyncio.TimeoutError:
+        test_error = "Connection test timed out after 30 seconds"
+
+    if test_error and not matched:
+        who = tokens.get('email') or tokens.get('preferred_username') or 'a different Microsoft account'
+        if tokens.get('email') or tokens.get('preferred_username') or tokens.get('upn'):
+            return _fail(
+                f"Microsoft signed in as {who}, but this mailbox is {mailbox}. "
+                "Nothing was saved. Sign in as the mailbox itself "
+                "(shared mailboxes use Azure app-only sign-in instead)."
+            )
+        return _fail(f"Microsoft 365 IMAP login failed for {mailbox}: {test_error}")
+
+    try:
+        project_id = int(pending['project_id'])
+    except (TypeError, ValueError):
+        return _fail("The project for this mailbox is missing. Nothing was saved.")
+    project = await db.get(Project, project_id)
+    if not project or project.workspace_id != user.workspace_id:
+        return _fail("That project is not in this company. Nothing was saved.")
+
+    account = None
+    if pending.get('account_id'):
+        account = (await db.execute(
+            select(IncomingEmailAccount).where(
+                IncomingEmailAccount.id == pending['account_id'],
+                IncomingEmailAccount.workspace_id == user.workspace_id,
+            )
+        )).scalar_one_or_none()
+        if not account:
+            return _fail("That email account no longer exists. Nothing was saved.")
+    else:
+        account = IncomingEmailAccount(
+            workspace_id=user.workspace_id,
+            name=pending['name'],
+            email_address=pending['email_address'],
+            project_id=project_id,
+            protocol=MS365_PROTOCOL,
+            imap_host=MS365_IMAP_HOST,
+            imap_port=MS365_IMAP_PORT,
+            imap_username=mailbox,
+            imap_password='',
+            imap_use_ssl=True,
+            is_active=True,
+            default_priority=pending.get('default_priority') or 'medium',
+            default_category=pending.get('default_category') or 'support',
+        )
+        db.add(account)
+
+    account.protocol = MS365_PROTOCOL
+    account.imap_host = MS365_IMAP_HOST
+    account.imap_port = MS365_IMAP_PORT
+    account.imap_use_ssl = True
+    account.imap_username = mailbox
+    if not account.imap_password:
+        account.imap_password = ''
+    account.ms365_refresh_token = encrypt_refresh_token(tokens['refresh_token'])
+    account.ms365_needs_reconnect = False
+    account.ms365_oauth_tenant_id = tokens.get('tenant_id') or None
+    if pending.get('used_override'):
+        account.ms365_oauth_client_id = pending['client_id']
+        account.ms365_oauth_client_secret = pending['client_secret']
+    else:
+        account.ms365_oauth_client_id = None
+        account.ms365_oauth_client_secret = None
+    # Interactive sign-in replaces app-only credentials so the mode is unambiguous.
+    account.ms365_tenant_id = None
+    account.ms365_client_id = None
+    account.ms365_client_secret = None
+    if pending.get('update_profile') or pending.get('account_id') is None:
+        account.name = pending['name']
+        account.email_address = pending['email_address']
+        account.project_id = project_id
+        account.default_priority = pending.get('default_priority') or account.default_priority
+        account.default_category = pending.get('default_category') or account.default_category
+        account.is_active = bool(pending.get('is_active', True))
+        raw_assign = pending.get('auto_assign_to_user_id') or ''
+        account.auto_assign_to_user_id = int(raw_assign) if str(raw_assign).isdigit() else None
+    account.updated_at = datetime.utcnow()
+    await db.commit()
+
+    if test_error:
+        request.session['flash_message'] = (
+            f"✓ Signed in with Microsoft as {mailbox}, but IMAP is not ready yet: {test_error} "
+            "Enable IMAP for the mailbox, then use Test."
+        )
+        request.session['flash_type'] = 'error'
+    else:
+        note = ""
+        who = tokens.get('email') or tokens.get('preferred_username')
+        if who and not matched:
+            note = f" (Microsoft account {who})"
+        request.session['flash_message'] = (
+            f"✓ {account.name} is signed in with Microsoft{note}. Incoming mail will become tickets."
+        )
+        request.session['flash_type'] = 'success'
+    return RedirectResponse('/web/admin/email-accounts', status_code=303)
 
 
 # --------------------------
@@ -21484,6 +21915,7 @@ async def web_superadmin_console(request: Request, db: AsyncSession = Depends(ge
     }
 
     from app.core import app_download, server_settings
+    from app.core.microsoft365_mail import server_app_status
     return templates.TemplateResponse('admin/superadmin.html', {
         'request': request,
         'user': user,
@@ -21500,6 +21932,7 @@ async def web_superadmin_console(request: Request, db: AsyncSession = Depends(ge
         'download_code': app_download.code_status(),
         'download_code_lengths': (app_download.MIN_LENGTH, app_download.MAX_LENGTH),
         'support_email': server_settings.support_email(),
+        'ms365_app': server_app_status(),
     })
 
 
@@ -21612,6 +22045,34 @@ async def web_superadmin_support_email(
     server_settings.update('support_email', support_email)
     logger.info(f"Support e-mail set to {support_email} by super admin '{user.username}'")
     return RedirectResponse('/web/superadmin?success=support_email', status_code=303)
+
+
+@router.post('/superadmin/microsoft-365')
+async def web_superadmin_microsoft_365(
+    request: Request,
+    client_id: str = Form(''),
+    client_secret: str = Form(''),
+    db: AsyncSession = Depends(get_session),
+):
+    """Save the multi-tenant Azure app used by Sign in with Microsoft."""
+    user, redirect = await _require_superadmin(request, db)
+    if redirect:
+        return redirect
+
+    from app.core.microsoft365_mail import save_server_oauth_app, server_app_status
+
+    client_id = client_id.strip()
+    client_secret = client_secret.strip()
+    current = server_app_status()
+    if not client_id:
+        save_server_oauth_app('', None)
+        logger.info(f"Microsoft 365 app cleared by super admin '{user.username}'")
+        return RedirectResponse('/web/superadmin?success=ms365_cleared', status_code=303)
+    if not client_secret and not (current.get('source') == 'console' and current.get('has_secret')):
+        return RedirectResponse('/web/superadmin?error=ms365_secret', status_code=303)
+    save_server_oauth_app(client_id, client_secret or None)
+    logger.info(f"Microsoft 365 app client id set by super admin '{user.username}'")
+    return RedirectResponse('/web/superadmin?success=ms365', status_code=303)
 
 
 @router.post('/superadmin/app-download-code')

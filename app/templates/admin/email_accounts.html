@@ -78,6 +78,25 @@
             <div class="text-sm text-gray-600 space-y-1 mb-4">
                 <div><i class="fas fa-server w-5 text-gray-400"></i> {{ account.imap_host }}:{{ account.imap_port }}</div>
                 <div><i class="fas fa-envelope w-5 text-gray-400"></i> Type: {% if account.protocol == 'microsoft365' %}Microsoft 365{% elif account.protocol == 'gmail' %}Gmail{% elif account.protocol == 'pop3' %}POP3{% else %}IMAP{% endif %}</div>
+                {% if account.protocol == 'microsoft365' %}
+                    {% set ms_mode = ms365_status.get(account.id) %}
+                    {% if ms_mode == 'delegated' %}
+                    <div class="text-green-700"><i class="fas fa-check-circle w-5"></i> Signed in with Microsoft</div>
+                    {% elif ms_mode == 'app_only' %}
+                    <div class="text-sky-800"><i class="fas fa-key w-5"></i> Azure app-only sign-in</div>
+                    {% else %}
+                    <div class="mt-2 p-2 bg-amber-50 border border-amber-200 rounded text-amber-900">
+                        <p class="font-medium">Reconnect with Microsoft</p>
+                        <p class="mt-1">Password sign-in no longer works for Microsoft 365. Mail from this mailbox is not being collected until you sign in again.</p>
+                        <form method="post" action="/web/admin/email-accounts/microsoft/start" class="mt-2">
+                            <input type="hidden" name="account_id" value="{{ account.id }}">
+                            <button type="submit" class="px-3 py-1.5 text-xs bg-amber-600 text-white rounded hover:bg-amber-700">
+                                Reconnect with Microsoft
+                            </button>
+                        </form>
+                    </div>
+                    {% endif %}
+                {% endif %}
                 <div><i class="fas fa-flag w-5 text-gray-400"></i> Priority: {{ account.default_priority | title }}</div>
                 {% if account.last_checked_at %}
                 <div><i class="fas fa-clock w-5 text-gray-400"></i> Last check: {{ account.last_checked_at | localtime('%b %d, %H:%M') }}</div>
@@ -138,33 +157,62 @@
                             <option value="gmail" {% if account.protocol == 'gmail' %}selected{% endif %}>Gmail</option>
                         </select>
                     </div>
-                    <details class="js-ms365 p-3 bg-sky-50 border border-sky-200 rounded-lg {% if account.protocol != 'microsoft365' %}hidden{% endif %}" {% if account.protocol == 'microsoft365' and account.ms365_tenant_id and account.ms365_client_id and account.ms365_client_secret %}open{% endif %}>
-                        <summary class="text-xs font-medium text-sky-900 cursor-pointer">Advanced: Azure app sign-in (only if password sign-in is blocked)</summary>
-                        <div class="space-y-2 mt-2">
-                        <p class="text-xs text-sky-800">Leave these empty to sign in with the email address and password, like Outlook. If all three are filled in, the Azure app sign-in is used instead.</p>
-                        <div>
-                            <label class="block text-xs font-medium text-gray-600 mb-1">Directory (tenant) ID</label>
-                            <input type="text" name="ms365_tenant_id" value="{{ account.ms365_tenant_id or '' }}"
-                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-medium text-gray-600 mb-1">Application (client) ID</label>
-                            <input type="text" name="ms365_client_id" value="{{ account.ms365_client_id or '' }}"
-                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-medium text-gray-600 mb-1">Client secret {% if account.ms365_client_secret %}(leave blank to keep current){% endif %}</label>
-                            <input type="password" name="ms365_client_secret" placeholder="••••••••" autocomplete="new-password"
-                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
-                        </div>
-                        {% if account.ms365_tenant_id or account.ms365_client_id or account.ms365_client_secret %}
-                        <label class="flex items-center text-xs text-gray-700">
-                            <input type="checkbox" name="ms365_clear_azure" class="mr-2">
-                            Remove the Azure app details and use the password instead
-                        </label>
-                        {% endif %}
-                        </div>
-                    </details>
+                    <input type="hidden" name="account_id" value="{{ account.id }}">
+                    <div class="js-ms365 p-3 bg-sky-50 border border-sky-200 rounded-lg space-y-2 {% if account.protocol != 'microsoft365' %}hidden{% endif %}">
+                        <p class="text-xs text-sky-900">Microsoft 365 signs in with Microsoft, not a password. Use the button below to consent, or the app-only fields for a shared mailbox.</p>
+                        <button type="submit" formaction="/web/admin/email-accounts/microsoft/start" formmethod="post"
+                                class="w-full px-3 py-2 text-sm bg-sky-700 text-white rounded hover:bg-sky-800">
+                            <i class="fab fa-microsoft mr-1"></i>Sign in with Microsoft
+                        </button>
+                        <details class="js-ms365-own">
+                            <summary class="text-xs font-medium text-sky-900 cursor-pointer">Optional: this company's own Azure app</summary>
+                            <div class="space-y-2 mt-2">
+                            <p class="text-xs text-sky-800">Leave empty to use the app configured for this server. A single-tenant app also needs its Directory (tenant) ID. Then click Sign in with Microsoft.</p>
+                            <div>
+                                <label class="block text-xs font-medium text-gray-600 mb-1">Directory (tenant) ID</label>
+                                <input type="text" name="ms365_oauth_tenant_id" value="{{ account.ms365_oauth_client_id and (account.ms365_oauth_tenant_id or '') or '' }}"
+                                       class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-medium text-gray-600 mb-1">Application (client) ID</label>
+                                <input type="text" name="ms365_oauth_client_id" value="{{ account.ms365_oauth_client_id or '' }}"
+                                       class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-medium text-gray-600 mb-1">Client secret {% if account.ms365_oauth_client_secret %}(leave blank to keep current){% endif %}</label>
+                                <input type="password" name="ms365_oauth_client_secret" placeholder="••••••••" autocomplete="new-password"
+                                       class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                            </div>
+                            </div>
+                        </details>
+                        <details {% if account.ms365_tenant_id and account.ms365_client_id and account.ms365_client_secret %}open{% endif %}>
+                            <summary class="text-xs font-medium text-sky-900 cursor-pointer">Advanced: Azure app-only sign-in (shared mailboxes)</summary>
+                            <div class="space-y-2 mt-2">
+                            <p class="text-xs text-sky-800">Fill in all three and Save. This does not use Sign in with Microsoft. It suits a shared mailbox.</p>
+                            <div>
+                                <label class="block text-xs font-medium text-gray-600 mb-1">Directory (tenant) ID</label>
+                                <input type="text" name="ms365_tenant_id" value="{{ account.ms365_tenant_id or '' }}"
+                                       class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-medium text-gray-600 mb-1">Application (client) ID</label>
+                                <input type="text" name="ms365_client_id" value="{{ account.ms365_client_id or '' }}"
+                                       class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-medium text-gray-600 mb-1">Client secret {% if account.ms365_client_secret %}(leave blank to keep current){% endif %}</label>
+                                <input type="password" name="ms365_client_secret" placeholder="••••••••" autocomplete="new-password"
+                                       class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                            </div>
+                            {% if account.ms365_tenant_id or account.ms365_client_id or account.ms365_client_secret %}
+                            <label class="flex items-center text-xs text-gray-700">
+                                <input type="checkbox" name="ms365_clear_azure" class="mr-2">
+                                Remove the Azure app-only details
+                            </label>
+                            {% endif %}
+                            </div>
+                        </details>
+                    </div>
                     <div class="grid grid-cols-2 gap-2 js-server">
                         <div>
                             <label class="block text-xs font-medium text-gray-600 mb-1">IMAP Host</label>
@@ -182,7 +230,7 @@
                         <input type="text" name="imap_username" value="{{ account.imap_username }}" required
                                class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
                     </div>
-                    <div class="js-password">
+                    <div class="js-password {% if account.protocol == 'microsoft365' %}hidden{% endif %}">
                         <label class="block text-xs font-medium text-gray-600 mb-1">Password (leave blank to keep current)</label>
                         <input type="password" name="imap_password" placeholder="••••••••"
                                class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
@@ -317,30 +365,59 @@
                     <p class="text-xs text-gray-500 mt-1">POP3 may work if IMAP port is blocked</p>
                 </div>
                 
-                <details id="ms365_fields" class="hidden mb-3 p-3 bg-sky-50 border border-sky-200 rounded-md">
-                    <summary class="text-xs font-medium text-sky-900 cursor-pointer">Advanced: Azure app sign-in (only if password sign-in is blocked)</summary>
-                    <div class="space-y-2 mt-2">
-                    <p class="text-xs text-sky-800">Leave these empty to sign in with the email address and password, like Outlook. If all three are filled in, the Azure app sign-in is used instead.</p>
-                    <div>
-                        <label class="block text-xs font-medium text-gray-600 mb-1">Directory (tenant) ID</label>
-                        <input type="text" name="ms365_tenant_id" id="ms365_tenant_id"
-                               class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
-                               placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-medium text-gray-600 mb-1">Application (client) ID</label>
-                        <input type="text" name="ms365_client_id" id="ms365_client_id"
-                               class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
-                               placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
-                    </div>
-                    <div>
-                        <label class="block text-xs font-medium text-gray-600 mb-1">Client secret</label>
-                        <input type="password" name="ms365_client_secret" id="ms365_client_secret" autocomplete="new-password"
-                               class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
-                               placeholder="Secret value from Certificates &amp; secrets">
-                    </div>
-                    </div>
-                </details>
+                <div id="ms365_fields" class="hidden mb-3 p-3 bg-sky-50 border border-sky-200 rounded-md space-y-2">
+                    <p class="text-xs text-sky-900">Microsoft 365 does not use a password. Enter the mailbox address, then Sign in with Microsoft and consent.</p>
+                    {% if not ms365_app_ready %}
+                    <p class="text-xs text-amber-800">This server does not have a Microsoft app configured yet. A super admin must save the Azure client ID and secret, or fill in this company's own app below. Shared mailboxes can use app-only sign-in instead.</p>
+                    {% endif %}
+                    <p class="text-xs text-sky-800 break-all">Azure redirect URI: <code>{{ ms365_redirect_uri }}</code></p>
+                    <details>
+                        <summary class="text-xs font-medium text-sky-900 cursor-pointer">Optional: this company's own Azure app</summary>
+                        <div class="space-y-2 mt-2">
+                        <p class="text-xs text-sky-800">Leave empty to use the server's app. For a single-tenant app, also enter the tenant ID.</p>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-600 mb-1">Directory (tenant) ID</label>
+                            <input type="text" name="ms365_oauth_tenant_id" id="ms365_oauth_tenant_id"
+                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
+                                   placeholder="Only for a single-tenant app">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-600 mb-1">Application (client) ID</label>
+                            <input type="text" name="ms365_oauth_client_id" id="ms365_oauth_client_id"
+                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-600 mb-1">Client secret</label>
+                            <input type="password" name="ms365_oauth_client_secret" id="ms365_oauth_client_secret" autocomplete="new-password"
+                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md">
+                        </div>
+                        </div>
+                    </details>
+                    <details>
+                        <summary class="text-xs font-medium text-sky-900 cursor-pointer">Advanced: Azure app-only sign-in (shared mailboxes)</summary>
+                        <div class="space-y-2 mt-2">
+                        <p class="text-xs text-sky-800">Fill in all three, then Add account. This does not open Sign in with Microsoft.</p>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-600 mb-1">Directory (tenant) ID</label>
+                            <input type="text" name="ms365_tenant_id" id="ms365_tenant_id"
+                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
+                                   placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-600 mb-1">Application (client) ID</label>
+                            <input type="text" name="ms365_client_id" id="ms365_client_id"
+                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
+                                   placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-600 mb-1">Client secret</label>
+                            <input type="password" name="ms365_client_secret" id="ms365_client_secret" autocomplete="new-password"
+                                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-md"
+                                   placeholder="Secret value from Certificates &amp; secrets">
+                        </div>
+                        </div>
+                    </details>
+                </div>
 
                 <div class="grid grid-cols-3 gap-3 mb-3" id="server_fields">
                     <div class="col-span-2">
@@ -386,7 +463,7 @@
                     IMAP SSL: port 993 | IMAP non-SSL: port 143<br>
                     POP3 SSL: port 995 | POP3 non-SSL: port 110<br>
                     Gmail: imap.gmail.com (IMAP) - Use App Password<br>
-                    Microsoft 365: outlook.office365.com, port 993, SSL - email address and password, like Outlook
+                    Microsoft 365: Sign in with Microsoft (outlook.office365.com, port 993, SSL). No password.
                 </div>
             </div>
 
@@ -403,19 +480,24 @@
                 var usernameInput = document.getElementById('username_input');
                 var usernameLabel = document.getElementById('username_label');
                 var isMs = protocol === 'microsoft365';
+                var submitBtn = document.getElementById('add_account_submit');
 
-                // Microsoft 365: email + password like Outlook; Azure fields are optional and collapsed
+                // Microsoft 365: Sign in with Microsoft. App-only is the shared-mailbox alternative.
                 msFields.classList.toggle('hidden', !isMs);
                 serverFields.classList.remove('hidden');
-                hostInput.required = true;
-                passwordFields.classList.remove('hidden');
-                // With all three Azure fields filled, the password is not needed
+                hostInput.required = !isMs;
+                passwordFields.classList.toggle('hidden', isMs);
                 var azureComplete = isMs && ['ms365_tenant_id', 'ms365_client_id', 'ms365_client_secret'].every(function (id) {
                     return document.getElementById(id).value.trim() !== '';
                 });
-                passwordInput.required = !azureComplete;
+                passwordInput.required = !isMs;
                 usernameInput.required = !isMs;
-                usernameLabel.textContent = isMs ? 'Email address (leave blank to use the email address above)' : 'Username (Email) *';
+                usernameLabel.textContent = isMs ? 'Mailbox (leave blank to use the email address above)' : 'Username (Email) *';
+                if (submitBtn) {
+                    submitBtn.innerHTML = (isMs && !azureComplete)
+                        ? '<i class="fab fa-microsoft mr-2"></i>Sign in with Microsoft'
+                        : '<i class="fas fa-plus mr-2"></i>Add Account';
+                }
 
                 if (isMs) {
                     hostInput.value = 'outlook.office365.com';
@@ -477,7 +559,7 @@
                         class="px-4 py-2 border border-gray-300 rounded-md text-gray-700 hover:bg-gray-50">
                     Cancel
                 </button>
-                <button type="submit"
+                <button type="submit" id="add_account_submit"
                         class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700">
                     <i class="fas fa-plus mr-2"></i>Add Account
                 </button>
@@ -499,6 +581,7 @@ document.addEventListener('change', function (event) {
     var protocol = select.value;
     var isMs = protocol === 'microsoft365';
     form.querySelectorAll('.js-ms365').forEach(function (el) { el.classList.toggle('hidden', !isMs); });
+    form.querySelectorAll('.js-password').forEach(function (el) { el.classList.toggle('hidden', isMs); });
     var host = form.querySelector('[name="imap_host"]');
     var port = form.querySelector('[name="imap_port"]');
     var ssl = form.querySelector('[name="imap_use_ssl"]');

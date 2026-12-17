@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from app.core.tenant_backup import (
+    SERVER_TABLES,
     TENANT_SCOPE,
     WorkspaceBackup,
     normalize_upload_path,
@@ -19,7 +20,7 @@ from app.core.tenant_backup import (
 )
 
 # Bookkeeping tables that hold no tenant data
-IGNORED_TABLES = {'alembic_version'}
+IGNORED_TABLES = set(SERVER_TABLES)
 
 
 def _model_tables() -> set[str]:

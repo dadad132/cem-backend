@@ -52,9 +52,14 @@ _INCOMPRESSIBLE_EXTENSIONS: Set[str] = {
 #   ('direct',)             has a workspace_id column -> WHERE workspace_id = :ws
 #   ('via', parent, fk)     scoped through a parent   -> WHERE fk IN (parent ids)
 #
-# Every table in the database must appear here. `verify_scope_coverage` reports
-# anything missing so a newly added table can never be silently left out of a
-# backup (which would also mean it was never checked for tenant isolation).
+# Every company table must appear in TENANT_SCOPE. These are server
+# bookkeeping and are not part of a company backup. ms365_oauth_pending holds
+# a Sign in with Microsoft attempt for at most 15 minutes.
+SERVER_TABLES = {'alembic_version', 'ms365_oauth_pending'}
+
+# `verify_scope_coverage` reports anything missing so a newly added table can
+# never be silently left out of a backup (which would also mean it was never
+# checked for tenant isolation).
 TENANT_SCOPE: Dict[str, Tuple] = {
     'workspace': ('root',),
 
@@ -230,8 +235,7 @@ def verify_scope_coverage(db_path: str = 'data.db') -> Dict[str, List[str]]:
     finally:
         conn.close()
     mapped = set(TENANT_SCOPE)
-    # alembic bookkeeping is server-level, not tenant data
-    ignore = {'alembic_version'}
+    ignore = set(SERVER_TABLES)
     return {
         'unmapped': sorted(live - mapped - ignore),
         'stale': sorted(mapped - live),
@@ -467,7 +471,7 @@ class WorkspaceBackup:
             cur = conn.cursor()
             live_tables = set(_existing_tables(cur))
             tables = _topological_order([t for t in TENANT_SCOPE if t in live_tables])
-            skipped = sorted(live_tables - set(TENANT_SCOPE) - {'alembic_version'})
+            skipped = sorted(live_tables - set(TENANT_SCOPE) - set(SERVER_TABLES))
             if skipped:
                 logger.warning(
                     'Workspace backup: tables not in the tenant scope map are '

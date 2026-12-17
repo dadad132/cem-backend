@@ -46,6 +46,14 @@ class Settings(BaseSettings):
     google_client_secret: str = Field("", alias="GOOGLE_CLIENT_SECRET")
     google_redirect_uri: str = Field("http://localhost:8000/web/auth/google/callback", alias="GOOGLE_REDIRECT_URI")
 
+    # Microsoft 365 delegated sign-in for incoming mail (multi-tenant Azure app).
+    # The super admin console can set the same values; a per-account override
+    # wins over both. Leave the redirect blank to use
+    # {public_base_url}/web/admin/email-accounts/microsoft/callback.
+    ms365_oauth_client_id: str = Field("", alias="MS365_OAUTH_CLIENT_ID")
+    ms365_oauth_client_secret: str = Field("", alias="MS365_OAUTH_CLIENT_SECRET")
+    ms365_oauth_redirect_uri: str = Field("", alias="MS365_OAUTH_REDIRECT_URI")
+
     @property
     def public_base_url(self) -> str:
         """Canonical public URL for this deployment based on APP_DOMAIN and APP_HTTPS_ONLY."""

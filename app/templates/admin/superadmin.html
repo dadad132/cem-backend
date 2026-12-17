@@ -41,6 +41,12 @@
 <div class="mb-4 p-4 bg-green-50 border border-green-200 rounded text-green-800">✅ Support e-mail saved. The download page now shows {{ support_email }}.</div>
 {% elif request.query_params.get('error') == 'support_email' %}
 <div class="mb-4 p-4 bg-red-50 border border-red-200 rounded text-red-800">❌ That is not a valid e-mail address. The support e-mail was not changed.</div>
+{% elif request.query_params.get('success') == 'ms365' %}
+<div class="mb-4 p-4 bg-green-50 border border-green-200 rounded text-green-800">✅ Microsoft 365 app saved. Company admins can use Sign in with Microsoft on Email Accounts.</div>
+{% elif request.query_params.get('success') == 'ms365_cleared' %}
+<div class="mb-4 p-4 bg-green-50 border border-green-200 rounded text-green-800">✅ Microsoft 365 app removed from this console. An environment variable is used if one is set.</div>
+{% elif request.query_params.get('error') == 'ms365_secret' %}
+<div class="mb-4 p-4 bg-red-50 border border-red-200 rounded text-red-800">❌ A client secret is required the first time you save the Microsoft 365 app.</div>
 {% elif request.query_params.get('error') == 'not_confirmed' %}
 <div class="mb-4 p-4 bg-red-50 border border-red-200 rounded text-red-800">❌ Restore cancelled — the confirmation phrase did not match.</div>
 {% elif request.query_params.get('error') == 'restore_failed' %}
@@ -212,6 +218,42 @@
     {{ download_code_lengths[0] }} to {{ download_code_lengths[1] }} characters, numbers or letters.
     Pages already unlocked with the old code lock again.
   </p>
+
+  <div class="mt-4 pt-4 border-t border-slate-200">
+    <h3 class="font-semibold">Microsoft 365 sign-in</h3>
+    <p class="text-sm text-slate-600 mt-1">
+      The Azure app every company uses when an admin clicks Sign in with Microsoft
+      on an incoming mailbox. Steps are in <code>docs/MICROSOFT_365_EMAIL.md</code>.
+      {% if ms365_app.source == 'environment' %}
+        Currently using the <strong>MS365_OAUTH_CLIENT_ID</strong> environment variable
+        ({{ ms365_app.client_id }}). Saving here replaces it for sign-in.
+      {% elif ms365_app.configured %}
+        Saved on this console ({{ ms365_app.client_id }}). A secret is stored encrypted.
+      {% else %}
+        Not configured yet. Sign in with Microsoft will not work until you save a client ID and secret, or set the environment variables.
+      {% endif %}
+    </p>
+    <p class="text-xs text-slate-500 mt-2 break-all">
+      Redirect URI to register in Azure, exactly: <code>{{ ms365_app.redirect_uri }}</code>
+    </p>
+    <form method="post" action="/web/superadmin/microsoft-365" class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end mt-3">
+      <label class="block">
+        <span class="text-sm text-slate-700">Application (client) ID</span>
+        <input type="text" name="client_id" value="{{ ms365_app.client_id if ms365_app.source == 'console' else '' }}"
+               autocomplete="off" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+               class="mt-1 w-full border border-slate-300 rounded px-3 py-2 text-sm">
+      </label>
+      <label class="block">
+        <span class="text-sm text-slate-700">Client secret {% if ms365_app.source == 'console' and ms365_app.has_secret %}(leave blank to keep){% endif %}</span>
+        <input type="password" name="client_secret" autocomplete="new-password"
+               class="mt-1 w-full border border-slate-300 rounded px-3 py-2 text-sm">
+      </label>
+      <button type="submit" class="px-4 py-2 bg-slate-900 text-white rounded hover:bg-slate-800">
+        Save Microsoft 365 app
+      </button>
+    </form>
+    <p class="text-xs text-slate-500 mt-2">Clear the client ID and save to remove the console value. Per-company overrides and app-only shared mailboxes are set on each email account.</p>
+  </div>
 
   <form method="post" action="/web/superadmin/support-email"
         class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end mt-4 pt-4 border-t border-slate-200">

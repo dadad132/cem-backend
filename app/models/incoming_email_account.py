@@ -45,18 +45,44 @@ class IncomingEmailAccount(SQLModel, table=True):
     # because a mailbox can renumber, which invalidates the mark.
     imap_uid_state: Optional[str] = Field(default=None)
 
-    # Microsoft 365 (protocol 'microsoft365'): OAuth2 client credentials from an
-    # Azure app registration. The mailbox is imap_username; IMAP is always
-    # outlook.office365.com:993 over SSL. Columns are added on startup for
-    # existing databases (see app/core/database.py).
+    # Microsoft 365 (protocol 'microsoft365'). IMAP is always
+    # outlook.office365.com:993 over SSL. The mailbox is imap_username.
+    #
+    # Delegated sign-in (the default): ms365_refresh_token is a Fernet
+    # ciphertext. Optional ms365_oauth_* overrides the server-wide Azure app
+    # for this mailbox only. ms365_needs_reconnect is set when that grant is
+    # expired or revoked.
+    #
+    # App-only sign-in (shared mailboxes): all three ms365_tenant_id /
+    # ms365_client_id / ms365_client_secret are set and there is no refresh
+    # token. Columns are added on startup for existing databases
+    # (see app/core/database.py).
     ms365_tenant_id: Optional[str] = Field(default=None)
     ms365_client_id: Optional[str] = Field(default=None)
     ms365_client_secret: Optional[str] = Field(default=None)
+    ms365_refresh_token: Optional[str] = Field(default=None)
+    ms365_needs_reconnect: bool = Field(default=False)
+    ms365_oauth_tenant_id: Optional[str] = Field(default=None)
+    ms365_oauth_client_id: Optional[str] = Field(default=None)
+    ms365_oauth_client_secret: Optional[str] = Field(default=None)
 
     # Timestamps
     last_checked_at: Optional[datetime] = Field(default=None)
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class Ms365OAuthPending(SQLModel, table=True):
+    """A Sign in with Microsoft attempt, kept until Microsoft redirects back.
+
+    The payload is encrypted. It holds the PKCE verifier and the app secret
+    for this one consent, and is deleted when the callback is handled.
+    """
+    __tablename__ = "ms365_oauth_pending"
+
+    state: str = Field(primary_key=True)
+    expires_at: datetime
+    payload: str
 
 
 class IncomingEmailAccountCreate(SQLModel):

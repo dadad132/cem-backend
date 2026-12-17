@@ -1916,10 +1916,24 @@ async def process_email_account(db: AsyncSession, account, *, llm_caller=None) -
     imap_password = account.imap_password
     imap_use_ssl = account.imap_use_ssl
     protocol = getattr(account, 'protocol', 'imap')  # Default to IMAP for backward compatibility
-    # Microsoft 365 signs in with OAuth2 (XOAUTH2) instead of a password
-    ms365_tenant_id = getattr(account, 'ms365_tenant_id', None)
-    ms365_client_id = getattr(account, 'ms365_client_id', None)
-    ms365_client_secret = getattr(account, 'ms365_client_secret', None)
+    # Microsoft 365 signs in with OAuth2 (XOAUTH2): delegated refresh token, or
+    # app-only client credentials. A password is never sent for these accounts.
+    from app.core.microsoft365_mail import (
+        auth_mode as ms365_auth_mode,
+        encrypt_refresh_token as ms365_encrypt_refresh_token,
+        imap_login_args as ms365_imap_login_args,
+        is_microsoft365 as ms365_is,
+        Microsoft365ReconnectRequired,
+    )
+    if ms365_is(protocol) and ms365_auth_mode(account) == "reconnect":
+        print(f"[Email Account] {account_name}: Reconnect with Microsoft — skipping until an admin signs in again")
+        _syslog('WARNING', 'Email Account', f'{account_name}: Reconnect with Microsoft',
+                'Refresh token missing, expired or revoked. Password sign-in is not used.',
+                workspace_id)
+        return []
+    ms365_login = ms365_imap_login_args(account)
+    # Filled in by the IMAP thread when Microsoft rotates the refresh token.
+    ms365_token_state: dict = {}
     default_priority = account.default_priority
     default_category = account.default_category
     auto_assign_to_user_id = account.auto_assign_to_user_id
@@ -2004,7 +2018,8 @@ async def process_email_account(db: AsyncSession, account, *, llm_caller=None) -
                 from app.core.microsoft365_mail import login_imap_for_account
                 login_imap_for_account(
                     mail, protocol, imap_username, imap_password,
-                    ms365_tenant_id, ms365_client_id, ms365_client_secret,
+                    token_state=ms365_token_state,
+                    **ms365_login,
                 )
                 _syslog('INFO', 'Email Account', f'IMAP connected to {imap_host}:{effective_port}', f'SSL={effective_ssl}', workspace_id)
                 
@@ -2166,13 +2181,36 @@ async def process_email_account(db: AsyncSession, account, *, llm_caller=None) -
             print(f"[Email Account] Could not preload processed message ids: {e}")
 
         # Fetch emails in thread pool (non-blocking)
-        raw_emails, uid_state_out = await asyncio.to_thread(connect_and_fetch)
+        try:
+            raw_emails, uid_state_out = await asyncio.to_thread(connect_and_fetch)
+        except Microsoft365ReconnectRequired as e:
+            # The grant is dead. Remember that so the next poll does not keep
+            # calling Microsoft, and do not take the scheduler down.
+            print(f"[Email Account] {account_name}: {e}")
+            _syslog('WARNING', 'Email Account', f'{account_name}: Reconnect with Microsoft',
+                    str(e)[:200], workspace_id)
+            try:
+                account.ms365_needs_reconnect = True
+                db.add(account)
+                await db.commit()
+            except Exception as save_e:
+                print(f"[Email Account] Could not save Reconnect with Microsoft flag: {save_e}")
+            return []
 
         # Persist how far we got, so the next poll starts from here. Saved even
-        # when nothing new arrived, so the mark keeps moving.
+        # when nothing new arrived, so the mark keeps moving. A rotated
+        # Microsoft refresh token is written in the same save.
         try:
+            rotated = ms365_token_state.get("refresh_token")
+            changed = False
+            if rotated:
+                account.ms365_refresh_token = ms365_encrypt_refresh_token(rotated)
+                account.ms365_needs_reconnect = False
+                changed = True
             if uid_state_out and uid_state_out != uid_state_in:
                 account.imap_uid_state = _json.dumps(uid_state_out)
+                changed = True
+            if changed:
                 db.add(account)
                 await db.commit()
         except Exception as e:
