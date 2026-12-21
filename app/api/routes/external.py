@@ -16,6 +16,9 @@ history,time_entries for those too, so no call per ticket is needed.
 GET /comments pages through every ticket's comments, with since=... for
 only the new ones.
 
+Create a ticket with POST /tickets. The key needs tickets:create, or full
+access (*). Only subject is required.
+
 Finishing a task does not archive it: POST /tasks/{id}/archive or
 POST /tasks/archive-done lets a bot move finished work out of the board.
 """
@@ -28,12 +31,14 @@ from types import SimpleNamespace
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, exists, func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+from starlette.routing import Match
 
 from app.core.api_scopes import (
     API_INTERNAL_NOTE_HISTORY_PREFIX,
@@ -67,7 +72,67 @@ from app.models.ticket import Ticket, TicketComment, TicketHistory, TicketTimeEn
 from app.models.user import User
 from app.models.workspace import Workspace
 
-router = APIRouter(prefix="/v1", tags=["External API"])
+
+def _iter_routes(routes):
+    for route in routes or ():
+        nested = getattr(route, "routes", None)
+        if nested:
+            yield from _iter_routes(nested)
+        else:
+            yield route
+
+
+def allowed_methods_for_scope(scope) -> list[str]:
+    """Union of methods for every route matching this request path.
+
+    FastAPI registers GET and POST /tickets as separate routes. Starlette's
+    default 405 Allow header only reports the first partial match, so a client
+    probing OPTIONS or PUT sees Allow: GET and concludes POST is missing.
+    """
+    path = scope.get("path") or ""
+    methods: set[str] = set()
+    app = scope.get("app")
+    router = scope.get("router")
+    candidates = []
+    if app is not None:
+        candidates.extend(getattr(app, "routes", []) or [])
+    if router is not None:
+        candidates.extend(getattr(router, "routes", []) or [])
+    for route in _iter_routes(candidates):
+        regex = getattr(route, "path_regex", None)
+        route_methods = getattr(route, "methods", None)
+        if regex is None or not route_methods:
+            continue
+        if regex.match(path):
+            methods.update(method for method in route_methods if method != "HEAD")
+    if methods:
+        methods.add("OPTIONS")
+    return sorted(methods)
+
+
+class ExternalAPIRoute(APIRoute):
+    """Return every allowed method on 405, not just the first matching route."""
+
+    def matches(self, scope):
+        match, child_scope = super().matches(scope)
+        if match == Match.PARTIAL:
+            allowed = allowed_methods_for_scope(scope)
+            if allowed:
+                child_scope = dict(child_scope)
+                child_scope["cem_allowed_methods"] = allowed
+        return match, child_scope
+
+    async def handle(self, scope, receive, send):
+        if self.methods and scope["method"] not in self.methods:
+            allowed = scope.get("cem_allowed_methods") or allowed_methods_for_scope(scope)
+            if not allowed:
+                allowed = sorted(self.methods)
+            headers = {"Allow": ", ".join(allowed)}
+            raise HTTPException(status_code=405, detail="Method Not Allowed", headers=headers)
+        await super().handle(scope, receive, send)
+
+
+router = APIRouter(prefix="/v1", tags=["External API"], route_class=ExternalAPIRoute)
 logger = logging.getLogger(__name__)
 
 TICKET_INCLUDES = ("comments", "history", "time_entries")
@@ -563,9 +628,19 @@ def _changed_since(since: datetime, allow_internal: bool = True):
     )
 
 
+def _options_response(scope_methods: str) -> Response:
+    return Response(status_code=204, headers={"Allow": scope_methods})
+
+
 # ---------------------------------------------------------------------------
-# GET /api/v1/tickets
+# OPTIONS / GET / POST /api/v1/tickets
 # ---------------------------------------------------------------------------
+
+@router.options("/tickets")
+async def tickets_collection_options():
+    """Advertise GET and POST so clients can discover ticket creation."""
+    return _options_response("GET, POST, OPTIONS")
+
 
 @router.get("/tickets")
 async def list_tickets(
@@ -649,8 +724,14 @@ async def list_tickets(
 
 
 # ---------------------------------------------------------------------------
-# GET /api/v1/tickets/{ticket_number}
+# OPTIONS / GET / PATCH /api/v1/tickets/{ticket_number}
 # ---------------------------------------------------------------------------
+
+@router.options("/tickets/{ticket_number}")
+async def ticket_detail_options(ticket_number: str):
+    """Advertise GET and PATCH for a single ticket."""
+    return _options_response("GET, PATCH, OPTIONS")
+
 
 @router.get("/tickets/{ticket_number}")
 async def get_ticket(
@@ -749,6 +830,7 @@ async def create_ticket(
             related_project_id=payload.project_id,
             external_ref=payload.external_ref,
             created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
         )
         db.add(ticket)
         try:
@@ -767,7 +849,13 @@ async def create_ticket(
                                       source_api_key_id=api_key.id)
     except Exception:
         logger.warning("Partner webhook dispatch failed", exc_info=True)
-    return JSONResponse(_ticket_to_dict(ticket), status_code=201)
+    allow_internal = can_access_internal_comments(api_key)
+    ctx = await _ticket_context(db, workspace, [ticket], frozenset(), False,
+                                allow_internal=allow_internal)
+    return JSONResponse(
+        _ticket_to_dict(ticket, ctx, workspace_zone(workspace), workspace, frozenset()),
+        status_code=201,
+    )
 
 
 async def _next_ticket_number(db: AsyncSession) -> str:

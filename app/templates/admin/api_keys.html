@@ -489,7 +489,7 @@
           <li><code class="font-mono text-green-700">GET /api/v1/tasks?project_ids=1,2</code></li>
           <li><code class="font-mono text-green-700">GET /api/v1/tickets?project_ids=1,2&amp;updated_since=...&amp;include=comments,history</code></li>
           <li><code class="font-mono text-green-700">GET /api/v1/comments</code> <span class="text-slate-400">(include_internal=true|false overrides the key default)</span></li>
-          <li><code class="font-mono text-blue-700">POST /api/v1/tickets</code> <span class="text-slate-400">(including project_id, external_ref)</span></li>
+          <li><code class="font-mono text-blue-700">POST /api/v1/tickets</code> <span class="text-slate-400">(needs tickets:create or full *; JSON subject required; optional description, priority, category, guest_*, project_id, external_ref)</span></li>
           <li><code class="font-mono text-amber-700">PATCH /api/v1/tickets/{ticket_number}</code> <span class="text-slate-400">(status, priority, closing_notes, close_type, billing fields, external_ref)</span></li>
           <li><code class="font-mono text-indigo-700">POST /api/v1/tickets/{ticket_number}/comments</code> <span class="text-slate-400">(is_internal: true with permission)</span></li>
         </ul>

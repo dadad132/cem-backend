@@ -50,11 +50,18 @@ def configured_values(raw: Optional[str]) -> tuple[str, ...]:
 
 
 def parse_scopes(raw: Optional[str]) -> Optional[frozenset[str]]:
-    """None (or blank) means a legacy key with unrestricted permissions."""
+    """None (or blank) means a legacy key with unrestricted permissions.
+
+    ``GET /api/v1/me`` reports full access as ``["*"]``. Treat that same
+    wildcard as unrestricted so a key stored with ``*`` can use every endpoint.
+    """
     values = _values(raw)
     if not values:
         return None
-    return frozenset(value.lower() for value in values)
+    scopes = frozenset(value.lower() for value in values)
+    if "*" in scopes:
+        return None
+    return scopes
 
 
 def has_scope(api_key: APIKey, scope: str) -> bool:

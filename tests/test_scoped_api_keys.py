@@ -77,7 +77,7 @@ def _headers(key: str) -> dict:
 # Pure scope helpers
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("raw", [None, "", "   ", " , , "])
+@pytest.mark.parametrize("raw", [None, "", "   ", " , , ", "*", " * ", "*, tickets:read"])
 def test_parse_scopes_none_means_legacy_full_access(raw):
     assert parse_scopes(raw) is None
 
@@ -103,6 +103,10 @@ def test_has_scope_and_require_scope():
     assert has_scope(scoped, "tickets:read") is True
     assert has_scope(scoped, "tickets:create") is True
     assert has_scope(scoped, "tickets:update") is False
+    star = _key_row(scopes="*")
+    for scope in ALL_API_SCOPES:
+        assert has_scope(star, scope) is True
+        require_scope(star, scope)
     with pytest.raises(HTTPException) as exc:
         require_scope(scoped, "users:read")
     assert exc.value.status_code == 403
